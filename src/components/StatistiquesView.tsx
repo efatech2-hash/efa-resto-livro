@@ -1,13 +1,23 @@
 import React, {useMemo, useState} from 'react';
-import {BarChart3, BedDouble, TrendingUp} from 'lucide-react';
+import {BarChart3, BedDouble, Download, FileText, History, TrendingUp, Wallet} from 'lucide-react';
 import {
+  formatDateTime,
   formatFCFA,
+  formatPaymentMode,
   type Chambre,
+  type ClientWhatsApp,
   type Commande,
   type Etablissement,
+  type Livraison,
+  type MenageTask,
   type Paiement,
+  type Reservation,
+  type RoleType,
   type Sejour,
 } from '../types/efa';
+import {computeComptaSummary, downloadFiscalBonsPdf, isHotelPaiement, type ComptaScope} from '../utils/ticketPdf';
+import {useI18n} from '../i18n/I18nContext';
+import {WhatsAppClientsPanel} from './WhatsAppClientsPanel';
 
 interface StatistiquesViewProps {
   etab: Etablissement;
@@ -15,6 +25,19 @@ interface StatistiquesViewProps {
   paiements: Paiement[];
   chambres: Chambre[];
   sejours: Sejour[];
+  reservations?: Reservation[];
+  livraisons?: Livraison[];
+  menageTasks?: MenageTask[];
+  clientsWhatsApp?: ClientWhatsApp[];
+  operatorRole?: RoleType;
+  onUpsertClientWhatsApp?: (params: {
+    nom?: string | null;
+    numero: string;
+    type: 'resto' | 'hotel' | 'livraison' | 'manuel';
+    dernierBon?: string | null;
+    dernierMontant?: number | null;
+  }) => Promise<{ok: boolean; error?: string}>;
+  onDeleteClientWhatsApp?: (id: string) => Promise<{ok: boolean; error?: string}>;
 }
 
 export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
@@ -23,16 +46,35 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
   paiements,
   chambres,
   sejours,
+  reservations = [],
+  livraisons = [],
+  menageTasks = [],
+  clientsWhatsApp = [],
+  onUpsertClientWhatsApp,
+  onDeleteClientWhatsApp,
 }) => {
-  const [period, setPeriod] = useState<'week' | 'month' | 'all'>('week');
+  const {t} = useI18n();
+  const [period, setPeriod] = useState<'day' | 'week' | 'month' | 'all'>('week');
+  const [comptaScope, setComptaScope] = useState<ComptaScope>('all');
+  const [historyFilter, setHistoryFilter] = useState<'commandes' | 'paiements' | 'livraisons' | 'hotel'>('commandes');
   const isPremium = etab.formule === 'premium';
 
   const cutoffMs = useMemo(() => {
-    const now = Date.now();
-    if (period === 'week') return now - 7 * 24 * 60 * 60 * 1000;
-    if (period === 'month') return now - 30 * 24 * 60 * 60 * 1000;
+    const now = new Date();
+    if (period === 'day') return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    if (period === 'week') return now.getTime() - 7 * 24 * 60 * 60 * 1000;
+    if (period === 'month') return now.getTime() - 30 * 24 * 60 * 60 * 1000;
     return 0;
   }, [period]);
+
+  const effectiveScope: ComptaScope = isPremium ? comptaScope : 'all';
+
+  const compta = useMemo(
+    () => computeComptaSummary(paiements, commandes, period, effectiveScope),
+    [paiements, commandes, period, effectiveScope]
+  );
+
+  const cmdById = useMemo(() => new Map(commandes.map((c) => [c.id, c])), [commandes]);
 
   const filteredCommandes = useMemo(
     () =>
@@ -47,12 +89,15 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
 
   const filteredPaiements = useMemo(
     () =>
-      paiements.filter(
-        (p) =>
-          p.mode_paiement !== 'Credit' &&
-          new Date(p.created_at).getTime() >= cutoffMs
-      ),
-    [paiements, cutoffMs]
+      paiements.filter((p) => {
+        if (p.mode_paiement.toLowerCase() === 'credit' || new Date(p.created_at).getTime() < cutoffMs) {
+          return false;
+        }
+        if (effectiveScope === 'all') return true;
+        const hotel = isHotelPaiement(p, cmdById);
+        return effectiveScope === 'hotel' ? hotel : !hotel;
+      }),
+    [paiements, cutoffMs, effectiveScope, cmdById]
   );
 
   const totalSales = useMemo(
@@ -61,6 +106,7 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
   );
 
   const daysSpan = useMemo(() => {
+    if (period === 'day') return 1;
     if (period === 'week') return 7;
     if (period === 'month') return 30;
     if (filteredPaiements.length === 0) return 1;
@@ -71,6 +117,27 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
   const avgPerDay = totalSales / daysSpan;
   const avgPerWeek = avgPerDay * 7;
   const avgPerMonth = avgPerDay * 30;
+
+  const periodCommandesAll = useMemo(
+    () => commandes.filter((c) => new Date(c.created_at).getTime() >= cutoffMs),
+    [commandes, cutoffMs]
+  );
+  const periodPaiementsAll = useMemo(
+    () => paiements.filter((p) => new Date(p.created_at).getTime() >= cutoffMs),
+    [paiements, cutoffMs]
+  );
+  const periodLivraisonsAll = useMemo(
+    () => livraisons.filter((l) => new Date(l.created_at).getTime() >= cutoffMs),
+    [livraisons, cutoffMs]
+  );
+  const periodSejoursAll = useMemo(
+    () => sejours.filter((s) => new Date(s.heure_arrivee).getTime() >= cutoffMs),
+    [sejours, cutoffMs]
+  );
+  const periodMenageAll = useMemo(
+    () => menageTasks.filter((m) => new Date(m.created_at).getTime() >= cutoffMs),
+    [menageTasks, cutoffMs]
+  );
 
   // Product breakdown
   const productStats = useMemo(() => {
@@ -124,10 +191,11 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
   const paymentModeStats = useMemo(() => {
     const map = new Map<string, {mode: string; count: number; total: number}>();
     for (const p of filteredPaiements) {
-      const cur = map.get(p.mode_paiement) || {mode: p.mode_paiement, count: 0, total: 0};
+      const normalized = formatPaymentMode(p.mode_paiement);
+      const cur = map.get(normalized) || {mode: normalized, count: 0, total: 0};
       cur.count += 1;
       cur.total += p.montant || 0;
-      map.set(p.mode_paiement, cur);
+      map.set(normalized, cur);
     }
     return Array.from(map.values()).sort((a, b) => b.total - a.total);
   }, [filteredPaiements]);
@@ -192,17 +260,18 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold text-[#161614]">
-            Statistiques & Rentabilité
+            {t('statsTitle')}
           </h1>
           <p className="text-xs text-stone-500">
-            Indicateurs calculés en direct depuis vos ventes, commandes et séjours Supabase.
+            Recettes Jour / Semaine / Mois, ventilation par mode, bons payés pour impôts et historique complet.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1 rounded-xl bg-stone-100 p-1 w-full sm:w-auto">
           {[
-            {id: 'week', label: '7 derniers jours'},
-            {id: 'month', label: '30 derniers jours'},
-            {id: 'all', label: 'Tout l’historique'},
+            {id: 'day', label: t('periodDay')},
+            {id: 'week', label: t('periodWeek')},
+            {id: 'month', label: t('periodMonth')},
+            {id: 'all', label: t('periodAll')},
           ].map((p) => (
             <button
               key={p.id}
@@ -217,6 +286,146 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
           ))}
         </div>
       </div>
+
+      {/* Section Compta (Bilan / Caisse) */}
+      <section className="rounded-2xl border border-stone-200 bg-white p-5 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-100 pb-3">
+          <div className="flex items-center gap-2">
+            <Wallet className="w-5 h-5 text-[#0E8A55]" />
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#161614]">
+                {t('comptaSectionTitle')}
+              </h2>
+              <p className="text-xs text-stone-500">
+                Total vendu et ventilation exacte par mode de paiement.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {isPremium && (
+              <div className="flex items-center gap-1 rounded-xl bg-stone-100 p-1">
+                {[
+                  {id: 'hotel', label: 'Hôtel seul'},
+                  {id: 'resto', label: 'Bar-Resto seul'},
+                  {id: 'all', label: 'Total Patron'},
+                ].map((sc) => (
+                  <button
+                    key={sc.id}
+                    type="button"
+                    onClick={() => setComptaScope(sc.id as ComptaScope)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-bold min-h-[38px] ${
+                      comptaScope === sc.id ? 'bg-[#0E8A55] text-white shadow-xs' : 'text-stone-600'
+                    }`}
+                  >
+                    {sc.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button
+              type="button"
+              disabled={compta.paidBons.length === 0}
+              onClick={() =>
+                downloadFiscalBonsPdf({
+                  etab,
+                  periodLabel: `${
+                    period === 'day'
+                      ? t('periodDay')
+                      : period === 'week'
+                      ? t('periodWeek')
+                      : period === 'month'
+                      ? t('periodMonth')
+                      : t('periodAll')
+                  }${
+                    effectiveScope === 'hotel'
+                      ? ' (Hôtel seul)'
+                      : effectiveScope === 'resto'
+                      ? ' (Bar-Resto seul)'
+                      : ''
+                  }`,
+                  paidBons: compta.paidBons,
+                  totalsByMode: compta.modeList,
+                  grandTotal: compta.periodTotal,
+                })
+              }
+              className="inline-flex items-center gap-2 rounded-xl bg-[#161614] px-4 py-2.5 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-40 min-h-[44px]"
+            >
+              <Download className="w-4 h-4" />
+              {t('exportTaxPdfBtn')} ({compta.paidBons.length})
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="rounded-xl border border-stone-200 bg-[#FAF9F6] p-4">
+            <span className="text-xs text-stone-500">{t('totalDay')}</span>
+            <p className="mt-1 font-mono text-2xl font-extrabold text-[#0E8A55] tabular-nums">
+              {formatFCFA(compta.totalJour)}
+            </p>
+          </div>
+          <div className="rounded-xl border border-stone-200 bg-[#FAF9F6] p-4">
+            <span className="text-xs text-stone-500">{t('totalWeek')}</span>
+            <p className="mt-1 font-mono text-2xl font-extrabold text-[#161614] tabular-nums">
+              {formatFCFA(compta.totalSemaine)}
+            </p>
+          </div>
+          <div className="rounded-xl border border-stone-200 bg-[#FAF9F6] p-4">
+            <span className="text-xs text-stone-500">{t('totalMonth')}</span>
+            <p className="mt-1 font-mono text-2xl font-extrabold text-[#161614] tabular-nums">
+              {formatFCFA(compta.totalMois)}
+            </p>
+          </div>
+        </div>
+
+        <div>
+          <p className="text-xs font-semibold text-stone-600 mb-2">
+            Total par mode sur la période sélectionnée :
+          </p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            {compta.modeList.map((m) => (
+              <div key={m.label} className="rounded-xl border border-stone-200 bg-white p-3.5">
+                <span className="text-xs font-semibold text-stone-600 block">{m.label}</span>
+                <span className="mt-1 block font-mono text-lg font-extrabold text-[#161614] tabular-nums">
+                  {formatFCFA(m.total)}
+                </span>
+                <span className="text-[11px] text-stone-500 font-mono">
+                  {m.count} bon(s) payé(s)
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-stone-200 overflow-hidden">
+          <div className="bg-[#FAF9F6] px-4 py-3 border-b border-stone-200 flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-[#161614] flex items-center gap-1.5">
+              <FileText className="w-4 h-4 text-[#0E8A55]" />
+              Liste des bons payés pour impôts ({compta.paidBons.length})
+            </span>
+            <span className="font-mono text-xs font-bold text-[#0E8A55] tabular-nums">
+              Total : {formatFCFA(compta.periodTotal)}
+            </span>
+          </div>
+          {compta.paidBons.length === 0 ? (
+            <p className="p-6 text-center text-xs text-stone-500">Aucun bon payé sur cette période.</p>
+          ) : (
+            <div className="max-h-72 overflow-y-auto divide-y divide-stone-100">
+              {compta.paidBons.map((b) => (
+                <div key={b.id} className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-mono font-bold text-[#161614] mr-2">{b.numero}</span>
+                    <span className="text-stone-600">{b.service}{b.client ? ` (${b.client})` : ''}</span>
+                    <span className="text-stone-400 ml-2">· {b.date} · {b.mode} · {b.caissier}</span>
+                  </div>
+                  <span className="font-mono font-bold text-emerald-800 tabular-nums shrink-0">
+                    {formatFCFA(b.montant)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Averages KPI Strip */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
@@ -317,7 +526,7 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
                   <div key={m.mode} className="rounded-xl border border-stone-100 bg-[#FAF9F6] p-3">
                     <div className="flex items-center justify-between text-sm">
                       <span className="font-semibold text-[#161614]">
-                        {m.mode === 'Especes' ? 'Espèces' : m.mode}
+                        {formatPaymentMode(m.mode)}
                       </span>
                       <span className="font-mono font-bold text-[#161614] tabular-nums">
                         {formatFCFA(m.total)}
@@ -485,6 +694,173 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
           )}
         </section>
       )}
+
+      {/* Historique Longue Durée (Patron / Gérant) */}
+      <section className="rounded-2xl border border-stone-200 bg-white overflow-hidden">
+        <div className="p-5 border-b border-stone-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <History className="w-5 h-5 text-[#0E8A55]" />
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#161614]">
+                Historique complet longue durée (Patron & Gérant)
+              </h2>
+              <p className="text-xs text-stone-500">
+                Filtré selon la période sélectionnée en haut (Jour / Semaine / Mois / Tout).
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1 rounded-xl bg-stone-100 p-1">
+            {[
+              {id: 'commandes', label: `Commandes (${periodCommandesAll.length})`},
+              {id: 'paiements', label: `Paiements (${periodPaiementsAll.length})`},
+              ...(etab.formule !== 'bar'
+                ? [{id: 'livraisons', label: `Livraisons (${periodLivraisonsAll.length})`}]
+                : []),
+              ...(isPremium
+                ? [{id: 'hotel', label: `Hôtel / Ménage (${periodSejoursAll.length + periodMenageAll.length})`}]
+                : []),
+            ].map((hf) => (
+              <button
+                key={hf.id}
+                type="button"
+                onClick={() => setHistoryFilter(hf.id as typeof historyFilter)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold min-h-[38px] ${
+                  historyFilter === hf.id ? 'bg-white text-[#161614] shadow-sm' : 'text-stone-600'
+                }`}
+              >
+                {hf.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="max-h-96 overflow-y-auto divide-y divide-stone-100">
+          {historyFilter === 'commandes' && (
+            periodCommandesAll.length === 0 ? (
+              <p className="p-8 text-center text-xs text-stone-500">Aucune commande sur cette période.</p>
+            ) : (
+              periodCommandesAll.map((c) => (
+                <div key={c.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-mono font-bold text-[#161614] mr-2">{c.numero_bon}</span>
+                    <span className="font-semibold text-stone-700">{c.cible}</span>
+                    <span className="text-stone-500 ml-2">
+                      · {c.serveur_nom} · {formatDateTime(c.created_at)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="rounded bg-stone-100 px-2 py-0.5 font-semibold text-stone-700">
+                      {c.statut_caisse}
+                    </span>
+                    <span className="rounded bg-stone-100 px-2 py-0.5 font-semibold text-stone-700">
+                      {c.statut_cuisine}
+                    </span>
+                    <span className="font-mono font-bold text-[#0E8A55] tabular-nums">
+                      {formatFCFA(c.montant_total)}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )
+          )}
+
+          {historyFilter === 'paiements' && (
+            periodPaiementsAll.length === 0 ? (
+              <p className="p-8 text-center text-xs text-stone-500">Aucun paiement sur cette période.</p>
+            ) : (
+              periodPaiementsAll.map((p) => (
+                <div key={p.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-semibold text-[#161614] mr-2">
+                      {formatPaymentMode(p.mode_paiement)}
+                    </span>
+                    <span className="text-stone-600">{p.client_nom || 'Comptoir'}</span>
+                    <span className="text-stone-400 ml-2">
+                      · {p.caissier_nom} · {formatDateTime(p.created_at)}
+                    </span>
+                  </div>
+                  <span className="font-mono font-bold text-emerald-800 tabular-nums shrink-0">
+                    {formatFCFA(p.montant)}
+                  </span>
+                </div>
+              ))
+            )
+          )}
+
+          {historyFilter === 'livraisons' && (
+            periodLivraisonsAll.length === 0 ? (
+              <p className="p-8 text-center text-xs text-stone-500">Aucune livraison sur cette période.</p>
+            ) : (
+              periodLivraisonsAll.map((l) => (
+                <div key={l.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="min-w-0">
+                    <span className="font-bold text-[#161614] mr-2">{l.client_nom}</span>
+                    <span className="text-stone-600">{l.quartier}</span>
+                    <span className="text-stone-400 ml-2">
+                      · {l.livreur_nom || 'Non assigné'} · {formatDateTime(l.delivered_at || l.created_at)}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="rounded bg-stone-100 px-2 py-0.5 font-semibold text-stone-700">
+                      {l.statut}
+                    </span>
+                    <span className="font-mono font-bold text-emerald-800 tabular-nums">
+                      {formatFCFA(l.montant_a_encaisser)}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )
+          )}
+
+          {historyFilter === 'hotel' && (
+            periodSejoursAll.length === 0 && periodMenageAll.length === 0 ? (
+              <p className="p-8 text-center text-xs text-stone-500">Aucune activité hôtel sur cette période.</p>
+            ) : (
+              <>
+                {periodSejoursAll.map((s) => (
+                  <div key={s.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div>
+                      <span className="font-bold text-[#161614] mr-2">Séjour Ch. {s.chambre_numero}</span>
+                      <span className="text-stone-600">{s.client_nom} ({s.type_sejour})</span>
+                      <span className="text-stone-400 ml-2">· {formatDateTime(s.heure_arrivee)}</span>
+                    </div>
+                    <span className="font-mono font-bold text-emerald-800 tabular-nums">
+                      {formatFCFA((s.montant_chambre || 0) + (s.supplement_prolongation || 0))}
+                    </span>
+                  </div>
+                ))}
+                {periodMenageAll.map((m) => (
+                  <div key={m.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div>
+                      <span className="font-bold text-[#161614] mr-2">Ménage Ch. {m.chambre_numero}</span>
+                      <span className="text-stone-600">Agent : {m.agent_nom || '—'}</span>
+                      <span className="text-stone-400 ml-2">· {formatDateTime(m.completed_at || m.created_at)}</span>
+                    </div>
+                    <span className="rounded bg-stone-100 px-2 py-0.5 font-semibold text-stone-700">
+                      {m.statut}
+                    </span>
+                  </div>
+                ))}
+              </>
+            )
+          )}
+        </div>
+      </section>
+
+      {/* Liste Clients WhatsApp (Patron & Gérant) */}
+      <WhatsAppClientsPanel
+        etab={etab}
+        clientsWhatsApp={clientsWhatsApp}
+        commandes={commandes}
+        livraisons={livraisons}
+        paiements={paiements}
+        sejours={sejours}
+        reservations={reservations}
+        onUpsertClientWhatsApp={onUpsertClientWhatsApp}
+        onDeleteClientWhatsApp={onDeleteClientWhatsApp}
+      />
     </div>
   );
 };

@@ -17,17 +17,19 @@ import {
   formatFCFA,
   formatFormuleName,
   getWhatsAppFormuleUrl,
-  ROLE_LABELS,
   type Formule,
   type FormuleId,
   type RoleType,
+  type SexeType,
 } from '../types/efa';
+import {LanguageSwitcher, useI18n, type AppLang} from '../i18n/I18nContext';
 import {PWAInstallBanner, PWAInstallButton, PWAInstallHeroButton} from './PWAComponents';
 
 export interface EmployeeLoginCandidate {
   id: string;
   nom: string;
   role: Exclude<RoleType, 'super_admin' | 'patron'>;
+  sexe?: SexeType | null;
 }
 
 interface AuthScreenProps {
@@ -37,7 +39,7 @@ interface AuthScreenProps {
   onAuthComplete: () => Promise<void>;
   onEmployeePinLogin: (params: {
     codeEtab: string;
-    employeId: string;
+    employeId?: string | null;
     pin: string;
   }) => Promise<{ok: boolean; error?: string}>;
   onSignOut?: () => Promise<void>;
@@ -55,6 +57,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   onEmployeePinLogin,
   onSignOut,
 }) => {
+  const {t, lang, setLang, roleLabel} = useI18n();
   const activeFormules = formules.length > 0 ? formules : DEFAULT_FORMULES;
   const [tab, setTab] = useState<AuthTab>(pendingUserId ? 'patron' : 'login');
 
@@ -62,6 +65,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [email, setEmail] = useState(pendingUserEmail || '');
   const [password, setPassword] = useState('');
   const [nom, setNom] = useState('');
+  const [sexe, setSexe] = useState<SexeType>('homme');
   const [telephone, setTelephone] = useState('');
   const [nomEtab, setNomEtab] = useState('');
   const [ville, setVille] = useState('Lomé');
@@ -103,12 +107,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       });
       if (rpcErr) throw rpcErr;
 
-      const parsed = data as {
-        etablissement?: {id: string; nom: string; code_etablissement: string};
+      const rawParsed = Array.isArray(data) ? data[0] : data;
+      const parsed = (rawParsed && typeof rawParsed === 'object' ? rawParsed : {}) as {
+        etablissement?: {id?: string; nom?: string; code_etablissement?: string};
         employes?: EmployeeLoginCandidate[];
       };
 
-      const list = parsed?.employes || [];
+      const list = (Array.isArray(parsed?.employes) ? parsed.employes : []).filter(
+        (emp): emp is EmployeeLoginCandidate => Boolean(emp && emp.id)
+      );
       setEtabPreviewNom(parsed?.etablissement?.nom || cleanCode);
       setEmpCandidates(list);
       try {
@@ -196,14 +203,27 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         uid = data.user?.id ?? null;
       }
 
-      const {error: rpcErr} = await supabase.rpc('register_patron_establishment', {
+      const baseParams = {
         p_nom_etab: nomEtab.trim(),
         p_nom_patron: nom.trim(),
         p_telephone: telephone.trim(),
         p_ville: ville.trim(),
         p_formule: selectedFormule,
+      };
+      let {error: rpcErr} = await supabase.rpc('register_patron_establishment', {
+        ...baseParams,
+        p_sexe: sexe,
       });
+      if (rpcErr && /p_sexe|function|signature|could not find/i.test(rpcErr.message || '')) {
+        const retry = await supabase.rpc('register_patron_establishment', baseParams);
+        rpcErr = retry.error;
+      }
       if (rpcErr) throw rpcErr;
+      try {
+        if (uid) localStorage.setItem(`efa_user_sexe_${uid}`, sexe);
+      } catch {
+        // Ignore
+      }
       await onAuthComplete();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erreur lors de la création de l’établissement');
@@ -214,22 +234,31 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const handleEmployeePinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedEmp) return;
+    if (!codeEtab.trim()) {
+      setError('Veuillez saisir le code de votre établissement.');
+      return;
+    }
     if (!/^\d{4}$/.test(pinCode.trim())) {
       setError('Entrez votre code PIN à 4 chiffres.');
       return;
     }
     setLoading(true);
     setError(null);
-    const res = await onEmployeePinLogin({
-      codeEtab: codeEtab.trim().toUpperCase(),
-      employeId: selectedEmp.id,
-      pin: pinCode.trim(),
-    });
-    setLoading(false);
-    if (!res.ok) {
-      setError(res.error || 'Connexion refusée');
+    try {
+      const res = await onEmployeePinLogin({
+        codeEtab: codeEtab.trim().toUpperCase(),
+        employeId: selectedEmp?.id || null,
+        pin: pinCode.trim(),
+      });
+      if (!res || !res.ok) {
+        setError(res?.error || 'PIN ou identifiant incorrect');
+        setPinCode('');
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'PIN ou identifiant incorrect');
       setPinCode('');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -256,24 +285,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           </div>
           <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-stone-600">
             <a href="#formules" className="hover:text-[#161614] transition-colors whitespace-nowrap shrink-0">
-              Formules SaaS
+              {t('saasPlans')}
             </a>
             <button
               type="button"
               onClick={() => setTab('patron')}
               className="hover:text-[#161614] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
             >
-              Essai 7 jours
+              {t('trial7Days')}
             </button>
             <button
               type="button"
               onClick={() => setTab('employe')}
               className="hover:text-[#161614] transition-colors whitespace-nowrap shrink-0 min-h-[40px]"
             >
-              Connexion Employé (PIN)
+              {t('empPinNav')}
             </button>
           </nav>
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <LanguageSwitcher />
             <PWAInstallButton />
             {pendingUserId && onSignOut ? (
               <button
@@ -281,7 +311,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 onClick={onSignOut}
                 className="rounded-xl border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 whitespace-nowrap shrink-0 min-h-[44px]"
               >
-                Déconnexion
+                {t('signOut')}
               </button>
             ) : (
               <button
@@ -289,7 +319,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 onClick={() => setTab('patron')}
                 className="hidden sm:inline-flex items-center rounded-xl bg-[#161614] px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800 transition-colors whitespace-nowrap shrink-0 min-h-[44px]"
               >
-                Démarrer l’essai
+                {t('startTrial')}
               </button>
             )}
           </div>
@@ -328,7 +358,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   tab === 'login' ? 'bg-white text-[#161614] shadow-sm' : 'text-stone-600 hover:text-[#161614]'
                 }`}
               >
-                Patron
+                {t('tabPatron')}
               </button>
             )}
             <button
@@ -342,7 +372,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 tab === 'employe' ? 'bg-white text-[#161614] shadow-sm' : 'text-stone-600 hover:text-[#161614]'
               }`}
             >
-              Employés
+              {t('tabEmployes')}
             </button>
             <button
               type="button"
@@ -355,7 +385,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 tab === 'patron' ? 'bg-white text-[#161614] shadow-sm' : 'text-stone-600 hover:text-[#161614]'
               }`}
             >
-              Créer Etab.
+              {t('tabCreateEtab')}
             </button>
           </div>
 
@@ -374,15 +404,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           {tab === 'login' && !pendingUserId && (
             <form onSubmit={handlePatronLogin} className="mt-5 space-y-4">
               <div>
-                <h2 className="font-display text-xl font-bold text-[#161614]">Connexion Patron</h2>
-                <p className="text-xs text-stone-500 mt-0.5">
-                  Réservé au propriétaire de l’établissement (e-mail et mot de passe).
-                </p>
+                <h2 className="font-display text-xl font-bold text-[#161614]">{t('patronLoginTitle')}</h2>
+                <p className="text-xs text-stone-500 mt-0.5">{t('patronLoginSub')}</p>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Adresse e-mail</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">{t('emailLabel')}</label>
                 <input
                   type="email"
+                  dir="ltr"
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
@@ -391,7 +420,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Mot de passe</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">{t('passwordLabel')}</label>
                 <input
                   type="password"
                   required
@@ -407,7 +436,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0E8A55] px-5 py-3.5 text-sm font-bold text-white hover:bg-[#0B7145] disabled:opacity-60 min-h-[52px]"
               >
                 <KeyRound className="w-4 h-4" />
-                {loading ? 'Connexion...' : 'Se connecter (Patron)'}
+                {loading ? t('connecting') : t('loginPatronBtn')}
               </button>
             </form>
           )}
@@ -416,17 +445,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           {tab === 'patron' && (
             <form onSubmit={handlePatronRegister} className="mt-5 space-y-3.5">
               <div>
-                <h2 className="font-display text-xl font-bold text-[#161614]">Créer un établissement</h2>
-                <p className="text-xs text-stone-500 mt-0.5">
-                  7 jours d’essai gratuit immédiat sans carte bancaire.
-                </p>
+                <h2 className="font-display text-xl font-bold text-[#161614]">{t('createEtabTitle')}</h2>
+                <p className="text-xs text-stone-500 mt-0.5">{t('createEtabSub')}</p>
               </div>
               {!pendingUserId && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs font-semibold text-stone-700 mb-1">E-mail Patron</label>
+                    <label className="block text-xs font-semibold text-stone-700 mb-1">{t('emailPatronLabel')}</label>
                     <input
                       type="email"
+                      dir="ltr"
                       required
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
@@ -435,21 +463,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-stone-700 mb-1">Mot de passe</label>
+                    <label className="block text-xs font-semibold text-stone-700 mb-1">{t('passwordLabel')}</label>
                     <input
                       type="password"
                       required
                       minLength={6}
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder="6+ caractères"
+                      placeholder="6+"
                       className="w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm focus:border-emerald-700 focus:outline-none min-h-[48px]"
                     />
                   </div>
                 </div>
               )}
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Nom de l’établissement</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">{t('etabNameLabel')}</label>
                 <input
                   type="text"
                   required
@@ -461,7 +489,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-stone-700 mb-1">Nom complet du Patron</label>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">{t('patronNameLabel')}</label>
                   <input
                     type="text"
                     required
@@ -472,9 +500,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-stone-700 mb-1">Téléphone</label>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">{t('phoneLabel')}</label>
                   <input
                     type="tel"
+                    dir="ltr"
                     value={telephone}
                     onChange={(e) => setTelephone(e.target.value)}
                     placeholder="+228 90 00 00 00"
@@ -484,7 +513,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-stone-700 mb-1">Ville</label>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">{t('cityLabel')}</label>
                   <input
                     type="text"
                     value={ville}
@@ -494,7 +523,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-stone-700 mb-1">Formules choisies</label>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">{t('planLabel')}</label>
                   <select
                     value={selectedFormule}
                     onChange={(e) => setSelectedFormule(e.target.value as FormuleId)}
@@ -508,34 +537,91 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   </select>
                 </div>
               </div>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-xl border border-stone-200 bg-[#FAF9F6] px-3.5 py-2.5">
+                <span className="text-xs font-semibold text-stone-700">{t('languagePrefLabel')}</span>
+                <div dir="ltr" className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      {id: 'fr', label: 'Français'},
+                      {id: 'en', label: 'English'},
+                      {id: 'ar', label: 'العربية'},
+                    ] as Array<{id: AppLang; label: string}>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setLang(opt.id)}
+                      className={`rounded-lg px-2.5 py-1.5 text-xs font-bold border transition-colors min-h-[36px] ${
+                        lang === opt.id
+                          ? 'border-[#0E8A55] bg-[#0E8A55] text-white'
+                          : 'border-stone-300 bg-white text-stone-700 hover:bg-stone-50'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-stone-200 bg-[#FAF9F6] px-3.5 py-2.5">
+                <span className="text-xs font-semibold text-stone-700">{t('genderLabel')}</span>
+                <div className="flex items-center gap-4">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#161614] cursor-pointer">
+                    <input
+                      type="radio"
+                      name="patron-sexe"
+                      value="homme"
+                      checked={sexe === 'homme'}
+                      onChange={() => setSexe('homme')}
+                      className="accent-[#0E8A55]"
+                    />
+                    <span>{t('maleLabel')} ({roleLabel('patron', 'homme')})</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#161614] cursor-pointer">
+                    <input
+                      type="radio"
+                      name="patron-sexe"
+                      value="femme"
+                      checked={sexe === 'femme'}
+                      onChange={() => setSexe('femme')}
+                      className="accent-[#0E8A55]"
+                    />
+                    <span>{t('femaleLabel')} ({roleLabel('patron', 'femme')})</span>
+                  </label>
+                </div>
+              </div>
               <button
                 type="submit"
                 disabled={loading}
                 className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0E8A55] px-5 py-3.5 text-sm font-bold text-white hover:bg-[#0B7145] disabled:opacity-60 min-h-[52px]"
               >
                 <Building2 className="w-4 h-4" />
-                {loading ? 'Création en cours...' : 'Créer et activer 7 jours gratuits'}
+                {loading ? t('creatingEtab') : t('createAndActivateBtn')}
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>
           )}
 
-          {/* TYPE 2: EMPLOYÉS (PAS d'e-mail -> Code Établissement -> Liste des noms -> Clic nom -> Code PIN 4 chiffres -> Entrée) */}
+          {/* TYPE 2: EMPLOYÉS (PAS d'e-mail -> Code Établissement + Code PIN 4 chiffres ou clic sur son nom) */}
           {tab === 'employe' && (
             <div className="mt-5 space-y-4">
               <div>
-                <h2 className="font-display text-xl font-bold text-[#161614]">Connexion Employé</h2>
-                <p className="text-xs text-stone-500 mt-0.5">
-                  Sans e-mail : cliquez sur votre nom puis entrez votre code PIN à 4 chiffres.
-                </p>
+                <h2 className="font-display text-xl font-bold text-[#161614]">{t('empLoginTitle')}</h2>
+                <p className="text-xs text-stone-500 mt-0.5">{t('empLoginSub')}</p>
               </div>
 
               {/* Étape 1 : Code établissement */}
               <div className="flex gap-2">
                 <input
                   type="text"
+                  dir="ltr"
                   value={codeEtab}
                   onChange={(e) => setCodeEtab(e.target.value.toUpperCase())}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void fetchEmployeesForCode(codeEtab);
+                    }
+                  }}
                   placeholder="Code EFA-XXXXXX"
                   className="flex-1 rounded-xl border border-stone-300 px-3.5 py-2.5 text-sm font-mono uppercase focus:border-emerald-700 focus:outline-none min-h-[48px]"
                 />
@@ -546,11 +632,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#161614] px-4 py-2.5 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-60 min-h-[48px] shrink-0"
                 >
                   <Search className="w-4 h-4" />
-                  {loadingEmps ? '...' : 'Afficher'}
+                  {loadingEmps ? '...' : t('showListBtn')}
                 </button>
               </div>
 
-              {/* Étape 2 : Liste des noms d'employés actifs (clic sur son nom) */}
+              {/* Étape 2 : Liste optionnelle des noms d'employés actifs */}
               {etabPreviewNom && !selectedEmp && (
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between text-xs">
@@ -560,10 +646,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   {empCandidates.length === 0 ? (
                     <div className="rounded-xl border border-stone-200 bg-[#FAF9F6] p-4 text-center text-xs text-stone-500">
                       <Users className="w-6 h-6 text-stone-400 mx-auto mb-1.5" />
-                      Aucun employé actif pour ce code. Le Patron doit vous ajouter dans Équipe & Config.
+                      Aucun employé actif pour ce code. Le Patron doit vous ajouter dans Configuration / Mon Équipe.
                     </div>
                   ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-64 overflow-y-auto pr-0.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-0.5">
                       {empCandidates.map((emp) => (
                         <button
                           key={emp.id}
@@ -573,11 +659,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                             setPinCode('');
                             setError(null);
                           }}
-                          className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-[#FAF9F6] hover:border-emerald-600 hover:bg-emerald-50/60 px-3.5 py-3 text-left transition-colors min-h-[54px]"
+                          className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-[#FAF9F6] hover:border-emerald-600 hover:bg-emerald-50/60 px-3.5 py-3 text-left transition-colors min-h-[52px]"
                         >
                           <div className="min-w-0">
                             <p className="font-bold text-sm text-[#161614] truncate">{emp.nom}</p>
-                            <p className="text-[11px] text-stone-500 truncate">{ROLE_LABELS[emp.role]}</p>
+                            <p className="text-[11px] text-stone-500 truncate">
+                              {roleLabel(emp.role, emp.sexe)}
+                            </p>
                           </div>
                           <ArrowRight className="w-4 h-4 text-emerald-700 shrink-0" />
                         </button>
@@ -587,14 +675,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </div>
               )}
 
-              {/* Étape 3 : Code PIN 4 chiffres -> Entrée */}
-              {selectedEmp && (
-                <form onSubmit={handleEmployeePinSubmit} className="space-y-4 rounded-xl border border-emerald-200 bg-[#FAF9F6] p-4">
+              {/* Étape 3 : Code PIN 4 chiffres -> Entrée (directement ou après sélection du nom) */}
+              <form onSubmit={handleEmployeePinSubmit} className="space-y-4 rounded-xl border border-emerald-200 bg-[#FAF9F6] p-4">
+                {selectedEmp ? (
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <p className="text-xs font-semibold text-emerald-800">{etabPreviewNom}</p>
                       <h3 className="font-display text-lg font-bold text-[#161614]">{selectedEmp.nom}</h3>
-                      <p className="text-xs text-stone-500">{ROLE_LABELS[selectedEmp.role]}</p>
+                      <p className="text-xs text-stone-500">
+                        {roleLabel(selectedEmp.role, selectedEmp.sexe)}
+                      </p>
                     </div>
                     <button
                       type="button"
@@ -606,71 +696,77 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       className="inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs font-semibold text-stone-700 min-h-[40px]"
                     >
                       <ArrowLeft className="w-3.5 h-3.5" />
-                      Noms
+                      {t('back')}
                     </button>
                   </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-stone-700 mb-1.5">
-                      Code PIN (4 chiffres)
-                    </label>
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      maxLength={4}
-                      required
-                      value={pinCode}
-                      onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                      placeholder="••••"
-                      className="w-full rounded-xl border border-stone-300 bg-white px-4 py-3 text-center font-mono text-2xl tracking-[0.6em] focus:border-emerald-700 focus:outline-none min-h-[52px]"
-                    />
+                ) : (
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold text-stone-700">{t('directPinTitle')}</p>
+                    {etabPreviewNom && (
+                      <span className="text-[11px] font-bold text-emerald-800 truncate">{etabPreviewNom}</span>
+                    )}
                   </div>
+                )}
 
-                  {/* Clavier numérique tactile pour smartphone / tablette */}
-                  <div className="grid grid-cols-3 gap-2">
-                    {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
-                      <button
-                        key={digit}
-                        type="button"
-                        onClick={() => appendPinDigit(digit)}
-                        className="rounded-xl border border-stone-200 bg-white py-2.5 font-mono text-lg font-bold text-[#161614] hover:bg-stone-100 active:scale-95 min-h-[48px]"
-                      >
-                        {digit}
-                      </button>
-                    ))}
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1.5">{t('pinLabel')}</label>
+                  <input
+                    type="password"
+                    dir="ltr"
+                    inputMode="numeric"
+                    maxLength={4}
+                    required
+                    value={pinCode}
+                    onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="••••"
+                    className="w-full rounded-xl border border-stone-300 bg-white px-4 py-3 text-center font-mono text-2xl tracking-[0.6em] focus:border-emerald-700 focus:outline-none min-h-[52px]"
+                  />
+                </div>
+
+                {/* Clavier numérique tactile pour smartphone / tablette */}
+                <div dir="ltr" className="grid grid-cols-3 gap-2">
+                  {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
                     <button
+                      key={digit}
                       type="button"
-                      onClick={() => setPinCode('')}
-                      className="rounded-xl border border-stone-200 bg-stone-100 py-2.5 text-xs font-bold text-stone-700 min-h-[48px]"
-                    >
-                      Effacer
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => appendPinDigit('0')}
+                      onClick={() => appendPinDigit(digit)}
                       className="rounded-xl border border-stone-200 bg-white py-2.5 font-mono text-lg font-bold text-[#161614] hover:bg-stone-100 active:scale-95 min-h-[48px]"
                     >
-                      0
+                      {digit}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setPinCode((p) => p.slice(0, -1))}
-                      className="rounded-xl border border-stone-200 bg-stone-100 py-2.5 text-xs font-bold text-stone-700 min-h-[48px]"
-                    >
-                      ←
-                    </button>
-                  </div>
-
+                  ))}
                   <button
-                    type="submit"
-                    disabled={loading || pinCode.length < 4}
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0E8A55] px-5 py-3.5 text-sm font-bold text-white hover:bg-[#0B7145] disabled:opacity-50 min-h-[52px]"
+                    type="button"
+                    onClick={() => setPinCode('')}
+                    className="rounded-xl border border-stone-200 bg-stone-100 py-2.5 text-xs font-bold text-stone-700 min-h-[48px]"
                   >
-                    <UserCheck className="w-4 h-4" />
-                    {loading ? 'Vérification...' : 'Entrée'}
+                    {t('clearPin')}
                   </button>
-                </form>
-              )}
+                  <button
+                    type="button"
+                    onClick={() => appendPinDigit('0')}
+                    className="rounded-xl border border-stone-200 bg-white py-2.5 font-mono text-lg font-bold text-[#161614] hover:bg-stone-100 active:scale-95 min-h-[48px]"
+                  >
+                    0
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPinCode((p) => p.slice(0, -1))}
+                    className="rounded-xl border border-stone-200 bg-stone-100 py-2.5 text-xs font-bold text-stone-700 min-h-[48px]"
+                  >
+                    ←
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loading || !codeEtab.trim() || pinCode.length < 4}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0E8A55] px-5 py-3.5 text-sm font-bold text-white hover:bg-[#0B7145] disabled:opacity-50 min-h-[52px]"
+                >
+                  <UserCheck className="w-4 h-4" />
+                  {loading ? t('verifying') : t('enterBtn')}
+                </button>
+              </form>
             </div>
           )}
         </section>
@@ -678,15 +774,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         {/* Left column on Tablet/Desktop: Value prop + Big Install Button + 3 Formules */}
         <section id="formules" className="md:col-span-6 lg:col-span-7 md:order-1 space-y-6">
           <div className="space-y-4">
-            <p className="text-xs font-semibold tracking-wide text-emerald-800">
-              Plateforme Multi-Établissements · Bar · Restaurant · Livraison · Hôtel
-            </p>
+            <p className="text-xs font-semibold tracking-wide text-emerald-800">{t('heroBadge')}</p>
             <h1 className="font-display text-2xl sm:text-3xl lg:text-4xl font-extrabold tracking-tight text-[#161614] [text-wrap:balance]">
-              Pilotez votre caisse, cuisine, stock, livraisons et chambres depuis un seul outil.
+              {t('heroTitle')}
             </h1>
-            <p className="text-sm sm:text-base text-stone-600 max-w-2xl leading-relaxed">
-              Encaissement Espèces et Mobile Money (Mixx by Yas, Moov Money, Orange Money, Wave), déduction automatique des recettes en stock et mode hors-ligne sur téléphone, tablette et ordinateur.
-            </p>
+            <p className="text-sm sm:text-base text-stone-600 max-w-2xl leading-relaxed">{t('heroDesc')}</p>
             <div className="pt-1 flex flex-wrap items-center gap-3">
               <PWAInstallHeroButton />
             </div>
@@ -772,7 +864,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0E8A55] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#0B7145] transition-colors min-h-[46px]"
                   >
                     <MessageCircle className="w-4 h-4 shrink-0" />
-                    <span>Payer</span>
+                    <span>{t('payBtn')}</span>
                     <ExternalLink className="w-3.5 h-3.5 opacity-80" />
                   </a>
                 </div>

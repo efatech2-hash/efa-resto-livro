@@ -6,20 +6,54 @@ export type RoleType =
   | 'caissier'
   | 'serveur'
   | 'cuisinier'
+  | 'barman'
   | 'livreur'
   | 'receptionniste'
-  | 'menage';
+  | 'menage'
+  | 'gerant';
+
+export type SexeType = 'homme' | 'femme';
 
 export type CycleAbonnement = 'mensuel' | 'annuel';
 export type StatutAbonnement = 'essai' | 'actif' | 'expire' | 'bloque';
-export type ModePaiement = 'Especes' | 'Mixx by Yas' | 'Moov Money' | 'Orange Money' | 'Wave' | 'Credit';
-export const TOGO_PAYMENT_MODES: Exclude<ModePaiement, 'Credit'>[] = [
-  'Mixx by Yas',
-  'Moov Money',
-  'Orange Money',
-  'Wave',
-  'Especes',
+export type ModePaiement =
+  | 'mix by yas'
+  | 'moov money'
+  | 'wave'
+  | 'orange money'
+  | 'carte bancaire'
+  | 'espèces'
+  | 'credit';
+export const TOGO_PAYMENT_MODES: Exclude<ModePaiement, 'credit'>[] = [
+  'mix by yas',
+  'moov money',
+  'wave',
+  'orange money',
+  'carte bancaire',
+  'espèces',
 ];
+export const PAYMENT_MODE_LABELS: Record<string, string> = {
+  'mix by yas': 'Mixx / T-Money (Yas)',
+  'moov money': 'Flooz (Moov Money)',
+  flooz: 'Flooz',
+  't-money': 'T-Money',
+  tmoney: 'T-Money',
+  mixx: 'Mixx',
+  'mixx by yas': 'Mixx (Yas)',
+  wave: 'Wave',
+  'orange money': 'Orange Money',
+  'carte bancaire': 'Carte',
+  espèces: 'Espèces',
+  especes: 'Espèces',
+  credit: 'Crédit Client',
+  'essai gratuit': 'Essai Gratuit',
+};
+
+export function formatPaymentMode(mode?: string | null): string {
+  if (!mode) return '—';
+  const key = mode.trim().toLowerCase();
+  return PAYMENT_MODE_LABELS[key] || mode;
+}
 export type ChambreStatut = 'LIBRE' | 'OCCUPEE' | 'EN_NETTOYAGE' | 'RESERVEE' | 'HORS_SERVICE';
 
 export interface ZoneLivraison {
@@ -67,6 +101,7 @@ export interface Profil {
   email: string | null;
   telephone: string | null;
   role: RoleType;
+  sexe?: SexeType | null;
   actif: boolean;
   created_at: string;
 }
@@ -79,6 +114,7 @@ export interface Employe {
   telephone: string | null;
   email: string | null;
   role: Exclude<RoleType, 'super_admin'>;
+  sexe?: SexeType | null;
   pin_code: string;
   actif: boolean;
   created_at: string;
@@ -235,6 +271,8 @@ export interface Sejour {
   client_nom: string;
   client_tel: string;
   piece_identite: string;
+  piece_type?: string | null;
+  piece_numero?: string | null;
   nb_personnes: number;
   type_sejour: 'Heure' | 'Nuit' | 'Journée';
   duree_prevue: number;
@@ -247,6 +285,21 @@ export interface Sejour {
   heure_depart_reelle: string | null;
   statut: 'EN_COURS' | 'TERMINE';
   receptionniste_nom: string | null;
+  created_at: string;
+}
+
+export interface ReservationTable {
+  id: string;
+  etablissement_id: string;
+  client_nom: string;
+  client_tel: string;
+  date_reservation: string;
+  heure_reservation: string;
+  nb_personnes: number;
+  numero_table: string;
+  statut: 'EN_ATTENTE' | 'VALIDEE' | 'ANNULEE';
+  cree_par?: string | null;
+  notes?: string | null;
   created_at: string;
 }
 
@@ -269,7 +322,7 @@ export interface Abonnement {
   formule: FormuleId;
   cycle: CycleAbonnement;
   montant: number;
-  mode_paiement: 'Mixx by Yas' | 'Moov Money' | 'Orange Money' | 'Wave' | 'Especes' | 'Essai Gratuit';
+  mode_paiement: Exclude<ModePaiement, 'credit'> | 'essai gratuit';
   reference_transaction: string | null;
   statut: 'EN_ATTENTE' | 'PAYE' | 'REFUSE';
   periode_debut: string;
@@ -277,16 +330,72 @@ export interface Abonnement {
   created_at: string;
 }
 
+export interface ClientWhatsApp {
+  id: string;
+  workspace_id: string;
+  nom: string;
+  numero: string;
+  type: 'resto' | 'hotel' | 'livraison' | 'manuel';
+  dernier_bon?: string | null;
+  dernier_montant?: number | null;
+  piece_type?: string | null;
+  piece_numero?: string | null;
+  date_creation: string;
+}
+
 export const ROLE_LABELS: Record<RoleType, string> = {
   super_admin: 'Super-Admin',
   patron: 'Patron',
-  caissier: 'Caissier',
   serveur: 'Serveur',
-  cuisinier: 'Cuisinier / Barman',
+  caissier: 'Caissier',
+  cuisinier: 'Cuisinier',
+  barman: 'Barman',
   livreur: 'Livreur',
-  receptionniste: 'Réceptionniste Hôtel',
-  menage: 'Femme de ménage',
+  menage: 'Ménager',
+  receptionniste: 'Réceptionniste',
+  gerant: 'Gérant',
 };
+
+export const ROLE_LABELS_FEMME: Record<RoleType, string> = {
+  super_admin: 'Super-Admin',
+  patron: 'Patronne',
+  serveur: 'Serveuse',
+  caissier: 'Caissière',
+  cuisinier: 'Cuisinière',
+  barman: 'Barmaid',
+  livreur: 'Livreuse',
+  menage: 'Ménagère',
+  receptionniste: 'Réceptionniste',
+  gerant: 'Gérante',
+};
+
+export function getRoleLabel(role: RoleType | string, sexe?: SexeType | string | null): string {
+  const r = role as RoleType;
+  if (sexe === 'femme') {
+    return ROLE_LABELS_FEMME[r] || ROLE_LABELS[r] || String(role);
+  }
+  return ROLE_LABELS[r] || String(role);
+}
+
+export const EMPLOYE_CREABLE_ROLES: Exclude<RoleType, 'super_admin' | 'patron'>[] = [
+  'serveur',
+  'caissier',
+  'cuisinier',
+  'barman',
+  'livreur',
+  'menage',
+  'receptionniste',
+  'gerant',
+];
+
+export function generateUniquePin(existingPins: string[] = []): string {
+  const used = new Set(existingPins.map((p) => p.trim()));
+  for (let i = 0; i < 100; i++) {
+    const candidate = String(Math.floor(1000 + Math.random() * 9000));
+    if (!used.has(candidate)) return candidate;
+  }
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
 
 export const DEFAULT_FORMULES: Formule[] = [
   {
@@ -364,7 +473,7 @@ export const CHAMBRE_STATUS_UI: Record<
     dot: 'bg-red-600',
   },
   EN_NETTOYAGE: {
-    label: 'EN NETTOYAGE',
+    label: 'À NETTOYER',
     bg: 'bg-amber-50',
     border: 'border-amber-300',
     text: 'text-amber-800',

@@ -14,12 +14,14 @@ import {
   formatDateTime,
   formatFCFA,
   formatFormuleName,
+  formatPaymentMode,
   TOGO_PAYMENT_MODES,
   type Abonnement,
   type CycleAbonnement,
   type Etablissement,
   type Formule,
   type FormuleId,
+  type ModePaiement,
 } from '../types/efa';
 
 interface SuperAdminDashboardProps {
@@ -44,7 +46,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const [payEtab, setPayEtab] = useState<Etablissement | null>(null);
   const [payFormule, setPayFormule] = useState<FormuleId>('resto');
   const [payCycle, setPayCycle] = useState<CycleAbonnement>('mensuel');
-  const [payMode, setPayMode] = useState<'Mixx by Yas' | 'Moov Money' | 'Orange Money' | 'Wave' | 'Especes'>('Mixx by Yas');
+  const [payMode, setPayMode] = useState<Exclude<ModePaiement, 'credit'>>('mix by yas');
   const [payRef, setPayRef] = useState('');
   const [submittingPay, setSubmittingPay] = useState(false);
 
@@ -486,7 +488,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           : formatDateTime(etab.essai_fin)}
                       </td>
                       <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
-                        {lastPay ? `${formatFCFA(lastPay.montant)} (${lastPay.mode_paiement})` : 'Essai gratuit'}
+                        {lastPay ? `${formatFCFA(lastPay.montant)} (${formatPaymentMode(lastPay.mode_paiement)})` : 'Essai gratuit'}
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-2">
@@ -580,7 +582,7 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 >
                   {TOGO_PAYMENT_MODES.map((m) => (
                     <option key={m} value={m}>
-                      {m === 'Especes' ? 'Espèces' : m}
+                      {formatPaymentMode(m)}
                     </option>
                   ))}
                 </select>
