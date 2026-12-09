@@ -43,6 +43,16 @@ import {
 } from '../utils/whatsappClients';
 import {searchDishImages, type DishImageResult} from '../utils/dishImageSearch';
 import {WhatsAppClientsPanel} from './WhatsAppClientsPanel';
+import {
+  ApprovisionnementSchema,
+  checkRateLimit,
+  MenuSchema,
+  sanitizeImageUrl,
+  sanitizeText,
+  StockSchema,
+  validateImageUploadFile,
+  validateWithSchema,
+} from '../lib/security';
 
 interface MenuStockViewProps {
   etab: Etablissement;
@@ -194,17 +204,33 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setShowNewMenu(true);
   };
 
-  const handleLocalPhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLocalPhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
 
+    const rl = checkRateLimit('upload_photo', 20, 60_000);
+    if (!rl.allowed) {
+      setFeedback(`Trop d’imports d’images. Patientez ${rl.retryAfterSec}s.`);
+      return;
+    }
+
+    const check = await validateImageUploadFile(file);
+    if (!check.ok) {
+      setFeedback(check.error);
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
       const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!rawDataUrl) return;
+      const safeRaw = sanitizeImageUrl(rawDataUrl);
+      if (!safeRaw) {
+        setFeedback('Format image non autorisé.');
+        return;
+      }
       const img = new Image();
-      img.onerror = () => setMPhoto(rawDataUrl);
+      img.onerror = () => setFeedback('Impossible de décoder cette image.');
       img.onload = () => {
         try {
           const maxDim = 640;
@@ -223,17 +249,17 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
           canvas.height = height;
           const ctx = canvas.getContext('2d');
           if (!ctx) {
-            setMPhoto(rawDataUrl);
+            setMPhoto(safeRaw);
             return;
           }
           ctx.drawImage(img, 0, 0, width, height);
           const compressed = canvas.toDataURL('image/jpeg', 0.8);
-          setMPhoto(compressed || rawDataUrl);
+          setMPhoto(sanitizeImageUrl(compressed) || safeRaw);
         } catch {
-          setMPhoto(rawDataUrl);
+          setMPhoto(safeRaw);
         }
       };
-      img.src = rawDataUrl;
+      img.src = safeRaw;
     };
     reader.readAsDataURL(file);
   };
@@ -269,16 +295,25 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   const handleAddMenu = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) return;
-    const res = await onCreateMenu({
+    const candidate = {
       etablissement_id: etab.id,
-      nom: mNom.trim(),
-      categorie: isBarOnly ? 'boisson' : mCat,
-      prix: mPrix,
-      cout_revient: mCout,
-      photo_url: mPhoto || null,
+      nom: sanitizeText(mNom, 120),
+      categorie: isBarOnly ? ('boisson' as const) : mCat,
+      prix: Math.round(Number(mPrix)),
+      cout_revient: Math.round(Number(mCout)),
+      photo_url: sanitizeImageUrl(mPhoto),
       est_plat_du_jour: false,
       est_epuise: false,
       recette: mRecette,
+    };
+    const valid = validateWithSchema(MenuSchema, candidate);
+    if (!valid.ok) {
+      setFeedback(valid.error);
+      return;
+    }
+    const res = await onCreateMenu({
+      ...valid.data,
+      photo_url: valid.data.photo_url ?? null,
     });
     if (!res.ok) {
       setFeedback(res.error || 'Erreur ajout produit');
@@ -293,48 +328,65 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setPhotoResults([]);
     setPhotoSearching(false);
     setPhotoSearchedOnce(false);
-    setFeedback(`Produit « ${mNom} » ajouté au menu.`);
+    setFeedback(`Produit « ${valid.data.nom} » ajouté au menu.`);
   };
 
   const handleAddStock = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) return;
-    const res = await onCreateStock({
+    const candidate = {
       etablissement_id: etab.id,
-      nom: sNom.trim(),
+      nom: sanitizeText(sNom, 120),
       categorie: sCat,
-      unite: sUnite.trim(),
-      quantite: sQty,
-      seuil_alerte: sSeuil,
-      prix_achat_unitaire: sPrixAchat,
-    });
+      unite: sanitizeText(sUnite, 40),
+      quantite: Number(sQty),
+      seuil_alerte: Number(sSeuil),
+      prix_achat_unitaire: Math.round(Number(sPrixAchat)),
+    };
+    const valid = validateWithSchema(StockSchema, candidate);
+    if (!valid.ok) {
+      setFeedback(valid.error);
+      return;
+    }
+    const res = await onCreateStock(valid.data);
     if (!res.ok) {
       setFeedback(res.error || 'Erreur ajout stock');
       return;
     }
     setShowNewStock(false);
     setSNom('');
-    setFeedback(`Article de stock « ${sNom} » enregistré.`);
+    setFeedback(`Article de stock « ${valid.data.nom} » enregistré.`);
   };
 
   const handleConfirmAppro = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!approStock || readOnly) return;
-    const res = await onApprovisionner({
+    const candidate = {
       etablissement_id: etab.id,
       stock_id: approStock.id,
-      quantite: approQty,
-      prix_achat_unitaire: approPrixUnit,
-      montant_total: Math.round(approQty * approPrixUnit),
-      fournisseur: approFournisseur.trim() || null,
+      quantite: Number(approQty),
+      prix_achat_unitaire: Math.round(Number(approPrixUnit)),
+      montant_total: Math.round(Number(approQty) * Number(approPrixUnit)),
+      fournisseur: sanitizeText(approFournisseur, 120) || null,
       note: null,
-      cree_par: operatorName,
+      cree_par: sanitizeText(operatorName, 120),
+    };
+    const valid = validateWithSchema(ApprovisionnementSchema, candidate);
+    if (!valid.ok) {
+      setFeedback(valid.error);
+      return;
+    }
+    const res = await onApprovisionner({
+      ...valid.data,
+      fournisseur: valid.data.fournisseur ?? null,
+      note: valid.data.note ?? null,
+      cree_par: valid.data.cree_par || operatorName,
     });
     if (!res.ok) {
       setFeedback(res.error || 'Erreur approvisionnement');
       return;
     }
-    setFeedback(`Approvisionnement +${approQty} ${approStock.unite} de ${approStock.nom} enregistré.`);
+    setFeedback(`Approvisionnement +${valid.data.quantite} ${approStock.unite} de ${approStock.nom} enregistré.`);
     setApproStock(null);
   };
 
@@ -485,8 +537,8 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                 <div key={m.id} className="rounded-2xl border border-stone-200 bg-white overflow-hidden flex flex-col justify-between">
                   <div className="flex gap-3 p-4">
                     <div className="w-20 h-20 rounded-xl bg-stone-100 overflow-hidden shrink-0">
-                      {m.photo_url ? (
-                        <img src={m.photo_url} alt={m.nom} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                      {sanitizeImageUrl(m.photo_url) ? (
+                        <img src={sanitizeImageUrl(m.photo_url) || ''} alt={m.nom} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
                       ) : (
                         <div className="w-full h-full flex items-center justify-center text-stone-400">
                           <UtensilsCrossed className="w-6 h-6" />
@@ -1068,12 +1120,15 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
               {!photoSearching && photoResults.length > 0 && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {photoResults.map((item) => {
-                    const selected = mPhoto === item.url;
+                    const safeThumb = sanitizeImageUrl(item.thumb);
+                    const safeUrl = sanitizeImageUrl(item.url);
+                    if (!safeThumb || !safeUrl) return null;
+                    const selected = mPhoto === safeUrl;
                     return (
                       <button
-                        key={item.url}
+                        key={safeUrl}
                         type="button"
-                        onClick={() => setMPhoto(item.url)}
+                        onClick={() => setMPhoto(safeUrl)}
                         title={item.title}
                         className={`group relative aspect-[4/3] rounded-xl overflow-hidden bg-stone-100 transition-all ${
                           selected
@@ -1082,7 +1137,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                         }`}
                       >
                         <img
-                          src={item.thumb}
+                          src={safeThumb}
                           alt={item.title}
                           referrerPolicy="no-referrer"
                           loading="lazy"
@@ -1108,16 +1163,16 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
               <input
                 ref={cameraInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp"
                 capture="environment"
-                onChange={handleLocalPhotoSelect}
+                onChange={(e) => void handleLocalPhotoSelect(e)}
                 className="hidden"
               />
               <input
                 ref={galleryInputRef}
                 type="file"
-                accept="image/*"
-                onChange={handleLocalPhotoSelect}
+                accept="image/jpeg,image/png,image/webp"
+                onChange={(e) => void handleLocalPhotoSelect(e)}
                 className="hidden"
               />
 
@@ -1140,10 +1195,10 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                 </button>
               </div>
 
-              {mPhoto && (
+              {sanitizeImageUrl(mPhoto) && (
                 <div className="relative w-full aspect-[16/9] max-h-44 rounded-xl bg-stone-100 overflow-hidden border-2 border-[#0E8A55] shadow-sm">
                   <img
-                    src={mPhoto}
+                    src={sanitizeImageUrl(mPhoto) || ''}
                     alt={mNom || 'Aperçu du plat'}
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"

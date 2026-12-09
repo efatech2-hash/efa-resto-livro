@@ -42,6 +42,12 @@ import {
   openWhatsAppUrl,
 } from '../utils/whatsappClients';
 import {RoomChargeVerificationModal} from './RoomChargeVerificationModal';
+import {
+  checkRateLimit,
+  sanitizeImageUrl,
+  sanitizeMultilineText,
+  sanitizeText,
+} from '../lib/security';
 
 interface ServeurViewProps {
   etab: Etablissement;
@@ -242,11 +248,17 @@ export const ServeurView: React.FC<ServeurViewProps> = ({
       setToast({type: 'err', text: 'Ajoutez au moins un article à la commande.'});
       return;
     }
+    const rl = checkRateLimit('create_cmd', 30, 60_000);
+    if (!rl.allowed) {
+      setToast({type: 'err', text: `Trop de commandes envoyées. Patientez ${rl.retryAfterSec}s.`});
+      return;
+    }
+
     let cible = '';
     let chambreId: string | null = null;
     let sejourId: string | null = null;
-    let resolvedClient = clientNom.trim() || null;
-    let resolvedTel = clientTel.trim() || null;
+    let resolvedClient = sanitizeText(clientNom, 120) || null;
+    let resolvedTel = sanitizeText(clientTel, 30) || null;
 
     if (typeService === 'Table') {
       cible = `Table ${tableNum}`;
@@ -292,7 +304,7 @@ export const ServeurView: React.FC<ServeurViewProps> = ({
       caissier_nom: null,
       client_nom: resolvedClient,
       client_tel: resolvedTel,
-      note: note.trim() || null,
+      note: sanitizeMultilineText(note, 400) || null,
     });
     setSending(false);
 
@@ -314,6 +326,11 @@ export const ServeurView: React.FC<ServeurViewProps> = ({
 
   const handleVerifiedRoomCharge = async ({chambre, sejour}: {chambre: Chambre; sejour: Sejour}) => {
     if (readOnly || cart.length === 0) return;
+    const rl = checkRateLimit('create_cmd', 30, 60_000);
+    if (!rl.allowed) {
+      setToast({type: 'err', text: `Trop de commandes envoyées. Patientez ${rl.retryAfterSec}s.`});
+      return;
+    }
     setSending(true);
     const numeroBon = `CH-${new Date().getHours().toString().padStart(2, '0')}${new Date()
       .getMinutes()
@@ -339,7 +356,7 @@ export const ServeurView: React.FC<ServeurViewProps> = ({
       caissier_nom: operatorName,
       client_nom: sejour.client_nom,
       client_tel: sejour.client_tel || null,
-      note: note.trim() || null,
+      note: sanitizeMultilineText(note, 400) || null,
       validated_at: new Date().toISOString(),
     });
     setSending(false);
@@ -638,9 +655,9 @@ export const ServeurView: React.FC<ServeurViewProps> = ({
                       }`}
                     >
                       <div className="w-28 sm:w-full sm:aspect-[4/3] bg-stone-100 relative overflow-hidden shrink-0">
-                        {item.photo_url ? (
+                        {sanitizeImageUrl(item.photo_url) ? (
                           <img
-                            src={item.photo_url}
+                            src={sanitizeImageUrl(item.photo_url) || ''}
                             alt={item.nom}
                             referrerPolicy="no-referrer"
                             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"

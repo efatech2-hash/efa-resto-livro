@@ -1,5 +1,7 @@
 import {useEffect, useState} from 'react';
 import type {SupabaseClient} from '@supabase/supabase-js';
+import {stripSensitivePinsFromEmployes} from './security';
+import type {Employe} from '../types/efa';
 
 export type NewOfflineOperation =
   | {
@@ -80,7 +82,14 @@ export function enqueueOfflineOp(op: NewOfflineOperation): OfflineOperation[] {
 
 export function saveCachedWorkspace<T>(etabId: string, data: T): void {
   try {
-    localStorage.setItem(`${CACHE_PREFIX}${etabId}`, JSON.stringify(data));
+    let payloadToSave: unknown = data;
+    if (data && typeof data === 'object' && 'employes' in data && Array.isArray((data as {employes?: Employe[]}).employes)) {
+      payloadToSave = {
+        ...data,
+        employes: stripSensitivePinsFromEmployes((data as {employes: Employe[]}).employes),
+      };
+    }
+    localStorage.setItem(`${CACHE_PREFIX}${etabId}`, JSON.stringify(payloadToSave));
   } catch {
     // Ignore quota limits
   }

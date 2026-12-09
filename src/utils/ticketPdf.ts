@@ -45,7 +45,7 @@ export function printTicketElementOnly(
     document.body.appendChild(printRoot);
   }
 
-  printRoot.innerHTML = '';
+  printRoot.replaceChildren();
   if (targetArea) {
     const clone = targetArea.cloneNode(true) as HTMLElement;
     clone.style.border = 'none';
@@ -70,7 +70,7 @@ export function printTicketElementOnly(
     if (cleaned) return;
     cleaned = true;
     document.body.classList.remove('printing-ticket');
-    if (printRoot) printRoot.innerHTML = '';
+    if (printRoot) printRoot.replaceChildren();
     window.removeEventListener('beforeprint', onBeforePrint);
     window.removeEventListener('afterprint', cleanup);
     if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);

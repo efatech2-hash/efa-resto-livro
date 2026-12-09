@@ -1,3 +1,5 @@
+import {sanitizeImageUrl} from '../lib/security';
+
 export interface DishImageResult {
   url: string;
   thumb: string;
@@ -8,7 +10,8 @@ const ALLOWED_IMAGE_EXT = /\.(jpe?g|png|webp)(\?.*)?$/i;
 const BLOCKED_IMAGE_EXT = /\.(svg|pdf|tiff?|ogg|ogv|webm|djvu)$/i;
 
 function isUsablePhotoUrl(url?: string | null, mime?: string | null): boolean {
-  if (!url || !url.startsWith('http')) return false;
+  if (!url || !url.startsWith('https://')) return false;
+  if (!sanitizeImageUrl(url)) return false;
   if (mime && !/^image\/(jpeg|jpg|png|webp)$/i.test(mime)) return false;
   if (BLOCKED_IMAGE_EXT.test(url)) return false;
   return true;

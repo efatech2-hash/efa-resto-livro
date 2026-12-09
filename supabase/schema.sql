@@ -338,6 +338,34 @@ CREATE TABLE IF NOT EXISTS public.reservations_tables (
 );
 
 -- ----------------------------------------------------------------------------
+-- 18. TABLES INTERNES DE SÉCURITÉ (RLS VERROUILLÉ)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.employee_sessions (
+  token_hash text PRIMARY KEY,
+  employe_id uuid NOT NULL REFERENCES public.employes(id) ON DELETE CASCADE,
+  etablissement_id uuid NOT NULL REFERENCES public.etablissements(id) ON DELETE CASCADE,
+  expires_at timestamptz NOT NULL DEFAULT (now() + interval '30 days'),
+  revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.login_rate_limits (
+  bucket_key text PRIMARY KEY,
+  attempts integer NOT NULL DEFAULT 0,
+  window_started_at timestamptz NOT NULL DEFAULT now(),
+  blocked_until timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS public.security_audit_logs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  etablissement_id uuid REFERENCES public.etablissements(id) ON DELETE CASCADE,
+  actor text NOT NULL,
+  action text NOT NULL,
+  detail jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ----------------------------------------------------------------------------
 -- INDEXES DE PERFORMANCE
 -- ----------------------------------------------------------------------------
 CREATE INDEX IF NOT EXISTS idx_profils_etab ON public.profils(etablissement_id);
@@ -354,6 +382,8 @@ CREATE INDEX IF NOT EXISTS idx_sejours_etab ON public.sejours(etablissement_id, 
 CREATE INDEX IF NOT EXISTS idx_menage_etab ON public.menage(etablissement_id, statut);
 CREATE INDEX IF NOT EXISTS idx_clients_whatsapp_ws_date ON public.clients_whatsapp(workspace_id, date_creation DESC);
 CREATE INDEX IF NOT EXISTS idx_reservations_tables_etab_date ON public.reservations_tables(etablissement_id, date_reservation DESC);
+CREATE INDEX IF NOT EXISTS idx_employee_sessions_emp ON public.employee_sessions(employe_id, etablissement_id);
+CREATE INDEX IF NOT EXISTS idx_security_audit_logs_etab ON public.security_audit_logs(etablissement_id, created_at DESC);
 
 -- Helper normalisation + upsert sans doublon pour clients_whatsapp
 CREATE OR REPLACE FUNCTION public.normalize_wa_phone(p_raw text)
@@ -404,12 +434,21 @@ BEGIN
   IF p_workspace_id IS NULL THEN
     RETURN;
   END IF;
+
+  IF current_user = 'authenticated' AND NOT public.is_super_admin() THEN
+    IF p_workspace_id IS DISTINCT FROM public.get_my_etablissement_id() THEN
+      RAISE EXCEPTION 'Accès refusé à cet établissement';
+    END IF;
+  ELSIF current_user = 'anon' THEN
+    RAISE EXCEPTION 'Authentification requise';
+  END IF;
+
   v_norm := public.normalize_wa_phone(p_numero);
   IF length(v_norm) < 6 THEN
     RETURN;
   END IF;
 
-  v_nom := COALESCE(NULLIF(trim(COALESCE(p_nom, '')), ''), 'Client');
+  v_nom := left(COALESCE(NULLIF(trim(COALESCE(p_nom, '')), ''), 'Client'), 120);
   v_type := CASE
     WHEN lower(trim(COALESCE(p_type, ''))) IN ('resto', 'hotel', 'livraison', 'manuel')
       THEN lower(trim(p_type))
@@ -423,10 +462,10 @@ BEGIN
     v_nom,
     v_norm,
     v_type,
-    NULLIF(trim(COALESCE(p_piece_type, '')), ''),
-    NULLIF(trim(COALESCE(p_piece_numero, '')), ''),
-    NULLIF(trim(COALESCE(p_bon, '')), ''),
-    p_montant,
+    NULLIF(left(trim(COALESCE(p_piece_type, '')), 30), ''),
+    NULLIF(left(trim(COALESCE(p_piece_numero, '')), 60), ''),
+    NULLIF(left(trim(COALESCE(p_bon, '')), 40), ''),
+    CASE WHEN p_montant IS NOT NULL AND p_montant >= 0 THEN p_montant ELSE NULL END,
     now()
   )
   ON CONFLICT (workspace_id, numero) DO UPDATE
@@ -661,7 +700,76 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
--- RPC : CONNEXION EMPLOYÉ PAR CODE ÉTABLISSEMENT + IDENTIFIANT EMPLOYÉ + PIN
+-- HELPER SESSIONS EMPLOYÉS (Token opaque SHA-256 ou PIN 4 chiffres)
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.resolve_employee_access(
+  p_etab_id uuid,
+  p_employe_id uuid,
+  p_pin_or_token text
+)
+RETURNS public.employes
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_emp public.employes%ROWTYPE;
+  v_secret text := trim(COALESCE(p_pin_or_token, ''));
+  v_hash text;
+BEGIN
+  SELECT * INTO v_emp
+  FROM public.employes
+  WHERE id = p_employe_id
+    AND etablissement_id = p_etab_id
+  LIMIT 1;
+
+  IF NOT FOUND OR v_emp.actif = false OR v_secret = '' THEN
+    RAISE EXCEPTION 'Accès employé refusé ou bloqué';
+  END IF;
+
+  IF v_secret LIKE 'tok:%' THEN
+    v_hash := encode(digest(v_secret, 'sha256'), 'hex');
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.employee_sessions s
+      WHERE s.token_hash = v_hash
+        AND s.employe_id = p_employe_id
+        AND s.etablissement_id = p_etab_id
+        AND s.revoked_at IS NULL
+        AND s.expires_at > now()
+    ) THEN
+      RAISE EXCEPTION 'Session employé expirée ou révoquée. Reconnectez-vous avec votre PIN.';
+    END IF;
+  ELSE
+    IF trim(v_emp.pin_code) <> v_secret THEN
+      RAISE EXCEPTION 'Accès employé refusé ou bloqué';
+    END IF;
+  END IF;
+
+  RETURN v_emp;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.employee_logout(p_token text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean text := trim(COALESCE(p_token, ''));
+BEGIN
+  IF v_clean LIKE 'tok:%' THEN
+    UPDATE public.employee_sessions
+    SET revoked_at = now()
+    WHERE token_hash = encode(digest(v_clean, 'sha256'), 'hex')
+      AND revoked_at IS NULL;
+  END IF;
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- RPC : CONNEXION EMPLOYÉ PAR CODE ÉTABLISSEMENT + PIN (RATE-LIMIT + TOKEN)
 -- ----------------------------------------------------------------------------
 DROP FUNCTION IF EXISTS public.verify_employee_pin_login(text, text, text);
 DROP FUNCTION IF EXISTS public.verify_employee_pin_login(text, uuid, text);
@@ -679,6 +787,9 @@ AS $$
 DECLARE
   v_clean_code text := upper(trim(COALESCE(p_code_etab, '')));
   v_clean_pin text := trim(COALESCE(p_pin, ''));
+  v_bucket text;
+  v_rl public.login_rate_limits%ROWTYPE;
+  v_attempts integer;
   v_etab_id uuid;
   v_etab_nom text;
   v_etab_code text;
@@ -702,9 +813,20 @@ DECLARE
   v_emp_etab_id uuid;
   v_emp_pin text;
   v_emp_actif boolean;
+  v_session_token text;
+  v_token_hash text;
 BEGIN
   IF v_clean_code = '' THEN
-    RAISE EXCEPTION 'Code établissement requis';
+    RETURN jsonb_build_object('ok', false, 'error', 'Code établissement requis');
+  END IF;
+
+  v_bucket := 'pin:' || v_clean_code || ':' || COALESCE(p_employe_id::text, 'direct');
+  SELECT * INTO v_rl FROM public.login_rate_limits WHERE bucket_key = v_bucket LIMIT 1;
+  IF FOUND AND v_rl.blocked_until IS NOT NULL AND v_rl.blocked_until > now() THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'error', 'Trop de tentatives PIN incorrectes. Patientez 5 minutes avant de réessayer.'
+    );
   END IF;
 
   SELECT
@@ -716,25 +838,11 @@ BEGIN
     v_etab_formule, v_etab_cycle, v_etab_statut, v_etab_essai_debut,
     v_etab_essai_fin, v_etab_abo_fin, v_etab_bloque, v_etab_tables, v_etab_zones, v_etab_created
   FROM public.etablissements
-  WHERE code_etablissement = v_clean_code
+  WHERE upper(trim(code_etablissement)) = v_clean_code
   LIMIT 1;
 
-  IF NOT FOUND THEN
-    SELECT
-      id, nom, code_etablissement, telephone, adresse, ville,
-      formule, cycle_abonnement, statut_abonnement, essai_debut,
-      essai_fin, abonnement_fin, est_bloque, nb_tables, zones_livraison, created_at
-    INTO
-      v_etab_id, v_etab_nom, v_etab_code, v_etab_telephone, v_etab_adresse, v_etab_ville,
-      v_etab_formule, v_etab_cycle, v_etab_statut, v_etab_essai_debut,
-      v_etab_essai_fin, v_etab_abo_fin, v_etab_bloque, v_etab_tables, v_etab_zones, v_etab_created
-    FROM public.etablissements
-    WHERE upper(trim(code_etablissement)) = v_clean_code
-    LIMIT 1;
-  END IF;
-
   IF v_etab_id IS NULL THEN
-    RAISE EXCEPTION 'Code établissement introuvable';
+    RETURN jsonb_build_object('ok', false, 'error', 'Code établissement introuvable');
   END IF;
 
   IF p_employe_id IS NOT NULL THEN
@@ -746,15 +854,10 @@ BEGIN
     LIMIT 1;
 
     IF NOT FOUND THEN
-      RAISE EXCEPTION 'Compte employé supprimé ou introuvable';
+      RETURN jsonb_build_object('ok', false, 'error', 'Compte employé supprimé ou introuvable');
     END IF;
-
     IF v_emp_actif = false THEN
-      RAISE EXCEPTION 'Accès désactivé par le Patron. Contactez votre responsable.';
-    END IF;
-
-    IF trim(v_emp_pin) <> v_clean_pin THEN
-      RAISE EXCEPTION 'Code PIN incorrect';
+      RETURN jsonb_build_object('ok', false, 'error', 'Accès désactivé par le Patron. Contactez votre responsable.');
     END IF;
   ELSE
     SELECT id, nom, role, COALESCE(sexe, 'homme'), etablissement_id, pin_code, actif
@@ -766,23 +869,65 @@ BEGIN
       AND actif = true
     ORDER BY created_at DESC
     LIMIT 1;
-
-    IF NOT FOUND THEN
-      IF EXISTS (
-        SELECT 1 FROM public.employes
-        WHERE etablissement_id = v_etab_id
-          AND pin_code = v_clean_pin
-          AND role <> 'patron'
-          AND actif = false
-      ) THEN
-        RAISE EXCEPTION 'Accès désactivé par le Patron. Contactez votre responsable.';
-      END IF;
-      RAISE EXCEPTION 'Code PIN incorrect pour cet établissement';
-    END IF;
   END IF;
+
+  IF v_emp_id IS NULL OR trim(v_emp_pin) <> v_clean_pin THEN
+    IF NOT FOUND AND p_employe_id IS NULL AND EXISTS (
+      SELECT 1 FROM public.employes
+      WHERE etablissement_id = v_etab_id
+        AND pin_code = v_clean_pin
+        AND role <> 'patron'
+        AND actif = false
+    ) THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'Accès désactivé par le Patron. Contactez votre responsable.');
+    END IF;
+
+    IF v_rl.bucket_key IS NULL OR v_rl.window_started_at < now() - interval '5 minutes' THEN
+      v_attempts := 1;
+    ELSE
+      v_attempts := v_rl.attempts + 1;
+    END IF;
+
+    INSERT INTO public.login_rate_limits (bucket_key, attempts, window_started_at, blocked_until)
+    VALUES (
+      v_bucket,
+      v_attempts,
+      CASE WHEN v_attempts = 1 THEN now() ELSE COALESCE(v_rl.window_started_at, now()) END,
+      CASE WHEN v_attempts >= 5 THEN now() + interval '5 minutes' ELSE NULL END
+    )
+    ON CONFLICT (bucket_key) DO UPDATE
+      SET attempts = EXCLUDED.attempts,
+          window_started_at = EXCLUDED.window_started_at,
+          blocked_until = EXCLUDED.blocked_until;
+
+    INSERT INTO public.security_audit_logs (etablissement_id, actor, action, detail)
+    VALUES (
+      v_etab_id,
+      COALESCE(p_employe_id::text, 'pin_direct'),
+      'pin_login_failed',
+      jsonb_build_object('attempts', v_attempts, 'locked', v_attempts >= 5)
+    );
+
+    RETURN jsonb_build_object(
+      'ok', false,
+      'error', CASE
+        WHEN v_attempts >= 5 THEN 'Trop de tentatives PIN incorrectes. Compte bloqué 5 minutes.'
+        ELSE 'Code PIN incorrect'
+      END
+    );
+  END IF;
+
+  DELETE FROM public.login_rate_limits WHERE bucket_key = v_bucket;
+
+  v_session_token := 'tok:' || encode(gen_random_bytes(24), 'hex');
+  v_token_hash := encode(digest(v_session_token, 'sha256'), 'hex');
+
+  INSERT INTO public.employee_sessions (token_hash, employe_id, etablissement_id, expires_at)
+  VALUES (v_token_hash, v_emp_id, v_etab_id, now() + interval '30 days');
 
   RETURN jsonb_build_object(
     'ok', true,
+    'session_token', v_session_token,
     'etablissement', jsonb_build_object(
       'id', v_etab_id,
       'nom', v_etab_nom,
@@ -814,7 +959,7 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
--- RPC : LECTURE WORKSPACE POUR EMPLOYÉ CONNECTÉ PAR PIN
+-- RPC : LECTURE WORKSPACE POUR EMPLOYÉ CONNECTÉ PAR TOKEN OU PIN
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.employee_get_workspace(
   p_etab_id uuid,
@@ -827,22 +972,11 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_emp_id uuid;
-  v_emp_pin text;
-  v_emp_actif boolean;
+  v_emp public.employes%ROWTYPE;
   v_etab jsonb;
   v_formule text;
 BEGIN
-  SELECT id, pin_code, actif
-  INTO v_emp_id, v_emp_pin, v_emp_actif
-  FROM public.employes
-  WHERE id = p_employe_id
-    AND etablissement_id = p_etab_id
-  LIMIT 1;
-
-  IF NOT FOUND OR v_emp_actif = false OR trim(v_emp_pin) <> trim(COALESCE(p_pin, '')) THEN
-    RAISE EXCEPTION 'Accès employé refusé ou bloqué';
-  END IF;
+  v_emp := public.resolve_employee_access(p_etab_id, p_employe_id, p_pin);
 
   SELECT
     jsonb_build_object(
@@ -889,7 +1023,7 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
--- RPC : MUTATIONS POS POUR EMPLOYÉ CONNECTÉ PAR PIN
+-- RPC : MUTATIONS POS POUR EMPLOYÉ CONNECTÉ PAR TOKEN OU PIN (RBAC STRICT)
 -- ----------------------------------------------------------------------------
 DROP FUNCTION IF EXISTS public.employee_mutate_workspace(uuid, uuid, text, text, jsonb);
 DROP FUNCTION IF EXISTS public.employee_mutate_workspace(text, uuid, uuid, jsonb, text);
@@ -911,33 +1045,17 @@ DECLARE
   v_cmd public.commandes%ROWTYPE;
   v_etab_actif boolean := false;
 BEGIN
-  SELECT * INTO v_emp
-  FROM public.employes
-  WHERE id = p_employe_id
-    AND etablissement_id = p_etab_id
-  LIMIT 1;
-
-  IF NOT FOUND OR v_emp.actif = false OR trim(v_emp.pin_code) <> trim(COALESCE(p_pin, '')) THEN
-    RAISE EXCEPTION 'Accès employé refusé ou bloqué';
-  END IF;
-
-  SELECT EXISTS (
-    SELECT 1
-    FROM public.etablissements e
-    WHERE e.id = p_etab_id
-      AND e.est_bloque = false
-      AND (
-        (e.statut_abonnement = 'actif' AND (e.abonnement_fin IS NULL OR e.abonnement_fin >= now()))
-        OR
-        (e.statut_abonnement = 'essai' AND e.essai_fin >= now())
-      )
-  ) INTO v_etab_actif;
+  v_emp := public.resolve_employee_access(p_etab_id, p_employe_id, p_pin);
+  v_etab_actif := public.is_etablissement_actif(p_etab_id);
 
   IF NOT v_etab_actif THEN
     RAISE EXCEPTION 'Établissement en lecture seule (abonnement expiré ou bloqué)';
   END IF;
 
   IF p_action = 'create_commande' THEN
+    IF v_emp.role NOT IN ('serveur', 'caissier', 'receptionniste', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé pour ce rôle (%)', v_emp.role;
+    END IF;
     INSERT INTO public.commandes (
       etablissement_id, numero_bon, type_service, cible, chambre_id, sejour_id,
       serveur_id, serveur_nom, items, montant_items, frais_livraison, montant_total,
@@ -952,9 +1070,9 @@ BEGIN
       v_emp.id,
       COALESCE(NULLIF(p_payload->>'serveur_nom', ''), v_emp.nom),
       COALESCE(p_payload->'items', '[]'::jsonb),
-      COALESCE((p_payload->>'montant_items')::integer, 0),
-      COALESCE((p_payload->>'frais_livraison')::integer, 0),
-      COALESCE((p_payload->>'montant_total')::integer, 0),
+      GREATEST(0, COALESCE((p_payload->>'montant_items')::integer, 0)),
+      GREATEST(0, COALESCE((p_payload->>'frais_livraison')::integer, 0)),
+      GREATEST(0, COALESCE((p_payload->>'montant_total')::integer, 0)),
       COALESCE(NULLIF(p_payload->>'statut_caisse', ''), 'EN_ATTENTE'),
       COALESCE(NULLIF(p_payload->>'statut_cuisine', ''), 'EN_ATTENTE'),
       NULLIF(p_payload->>'client_nom', ''),
@@ -980,6 +1098,9 @@ BEGIN
     RETURN jsonb_build_object('ok', true, 'data', to_jsonb(v_cmd));
 
   ELSIF p_action = 'validate_commande' THEN
+    IF v_emp.role NOT IN ('caissier', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : validation réservée à la Caisse ou au Gérant';
+    END IF;
     UPDATE public.commandes
     SET statut_caisse = 'VALIDEE',
         caissier_nom = COALESCE(p_payload->>'caissier_nom', v_emp.nom),
@@ -988,6 +1109,12 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'encaisser_commande' THEN
+    IF v_emp.role NOT IN ('caissier', 'receptionniste', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : encaissement réservé à la Caisse';
+    END IF;
+    IF COALESCE((p_payload->>'montant')::integer, 0) < 0 THEN
+      RAISE EXCEPTION 'Montant négatif interdit';
+    END IF;
     UPDATE public.commandes
     SET statut_caisse = p_payload->>'statut_caisse',
         chambre_id = COALESCE(NULLIF(p_payload->>'chambre_id', '')::uuid, chambre_id),
@@ -1020,6 +1147,12 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'settle_credit' THEN
+    IF v_emp.role NOT IN ('caissier', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : règlement crédit réservé à la Caisse';
+    END IF;
+    IF COALESCE((p_payload->>'montant')::integer, 0) < 0 THEN
+      RAISE EXCEPTION 'Montant négatif interdit';
+    END IF;
     UPDATE public.paiements
     SET est_regle = true
     WHERE id = (p_payload->>'paiement_id')::uuid AND etablissement_id = p_etab_id;
@@ -1042,12 +1175,21 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'update_kitchen_status' THEN
+    IF v_emp.role NOT IN ('cuisinier', 'barman', 'serveur', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé pour ce rôle';
+    END IF;
+    IF p_payload->>'statut_cuisine' NOT IN ('EN_ATTENTE', 'EN_PREPARATION', 'PRET', 'SERVI') THEN
+      RAISE EXCEPTION 'Statut cuisine invalide';
+    END IF;
     UPDATE public.commandes
     SET statut_cuisine = p_payload->>'statut_cuisine'
     WHERE id = (p_payload->>'id')::uuid AND etablissement_id = p_etab_id;
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'create_delivery' THEN
+    IF v_emp.role NOT IN ('gerant', 'patron', 'caissier', 'serveur') THEN
+      RAISE EXCEPTION 'Accès refusé pour créer une livraison';
+    END IF;
     INSERT INTO public.commandes (
       etablissement_id, numero_bon, type_service, cible, serveur_id, serveur_nom, items,
       montant_items, frais_livraison, montant_total, statut_caisse, statut_cuisine,
@@ -1060,9 +1202,9 @@ BEGIN
       v_emp.id,
       COALESCE(p_payload->>'operateur_nom', v_emp.nom),
       COALESCE(p_payload->'items', '[]'::jsonb),
-      (p_payload->>'montant_items')::integer,
-      (p_payload->>'frais_livraison')::integer,
-      (p_payload->>'montant_total')::integer,
+      GREATEST(0, COALESCE((p_payload->>'montant_items')::integer, 0)),
+      GREATEST(0, COALESCE((p_payload->>'frais_livraison')::integer, 0)),
+      GREATEST(0, COALESCE((p_payload->>'montant_total')::integer, 0)),
       'EN_ATTENTE',
       'EN_ATTENTE',
       p_payload->>'client_nom',
@@ -1081,8 +1223,8 @@ BEGIN
       p_payload->>'client_tel',
       p_payload->>'quartier',
       p_payload->>'adresse_detail',
-      (p_payload->>'frais_livraison')::integer,
-      (p_payload->>'montant_total')::integer,
+      v_cmd.frais_livraison,
+      v_cmd.montant_total,
       NULLIF(p_payload->>'livreur_id', '')::uuid,
       NULLIF(p_payload->>'livreur_nom', ''),
       'EN_ATTENTE'
@@ -1090,6 +1232,12 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'update_delivery_status' THEN
+    IF v_emp.role NOT IN ('livreur', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : réservé au Livreur ou au Gérant';
+    END IF;
+    IF p_payload->>'statut' NOT IN ('EN_COURS', 'LIVRE') THEN
+      RAISE EXCEPTION 'Statut livraison invalide';
+    END IF;
     UPDATE public.livraisons
     SET statut = p_payload->>'statut',
         livreur_id = COALESCE(NULLIF(p_payload->>'livreur_id', '')::uuid, livreur_id, v_emp.id),
@@ -1099,6 +1247,9 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'update_chambre_statut' THEN
+    IF v_emp.role NOT IN ('receptionniste', 'menage', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : module Hôtel';
+    END IF;
     DECLARE
       v_ch_id uuid := (p_payload->>'chambre_id')::uuid;
       v_ch_num text;
@@ -1127,11 +1278,14 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'check_in' THEN
+    IF v_emp.role NOT IN ('receptionniste', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : Check-in réservé à la Réception';
+    END IF;
     DECLARE
       v_sejour_id uuid;
       v_pay_mode text := NULLIF(trim(COALESCE(p_payload->>'paiement_immediat_mode', '')), '');
-      v_montant_ch integer := COALESCE((p_payload->>'montant_chambre')::integer, 0);
-      v_acompte integer := COALESCE((p_payload->>'acompte_verse')::integer, 0);
+      v_montant_ch integer := GREATEST(0, COALESCE((p_payload->>'montant_chambre')::integer, 0));
+      v_acompte integer := GREATEST(0, COALESCE((p_payload->>'acompte_verse')::integer, 0));
     BEGIN
       INSERT INTO public.sejours (
         etablissement_id, chambre_id, chambre_numero, client_nom, client_tel, piece_identite,
@@ -1146,10 +1300,10 @@ BEGIN
         p_payload->>'piece_identite',
         COALESCE(NULLIF(p_payload->>'piece_type', ''), 'CENI'),
         COALESCE(NULLIF(p_payload->>'piece_numero', ''), p_payload->>'piece_identite'),
-        (p_payload->>'nb_personnes')::integer,
+        GREATEST(1, LEAST(20, COALESCE((p_payload->>'nb_personnes')::integer, 1))),
         p_payload->>'type_sejour',
-        (p_payload->>'duree_prevue')::integer,
-        (p_payload->>'prix_unitaire')::integer,
+        GREATEST(1, LEAST(365, COALESCE((p_payload->>'duree_prevue')::integer, 1))),
+        GREATEST(0, COALESCE((p_payload->>'prix_unitaire')::integer, 0)),
         v_montant_ch,
         v_acompte,
         (p_payload->>'heure_arrivee')::timestamptz,
@@ -1188,13 +1342,16 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'check_out' THEN
+    IF v_emp.role NOT IN ('receptionniste', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : Check-out réservé à la Réception';
+    END IF;
     DECLARE
       v_co_sejour_id uuid := (p_payload->>'sejour_id')::uuid;
       v_co_ch_id uuid;
       v_co_ch_num text;
     BEGIN
       UPDATE public.sejours
-      SET supplement_prolongation = (p_payload->>'supplement_prolongation')::integer,
+      SET supplement_prolongation = GREATEST(0, COALESCE((p_payload->>'supplement_prolongation')::integer, 0)),
           heure_depart_reelle = now(),
           statut = 'TERMINE'
       WHERE id = v_co_sejour_id AND etablissement_id = p_etab_id
@@ -1229,7 +1386,7 @@ BEGIN
         (p_payload->>'sejour_id')::uuid,
         'sejour_checkout',
         p_payload->>'mode_paiement',
-        (p_payload->>'montant')::integer,
+        GREATEST(0, (p_payload->>'montant')::integer),
         p_payload->>'client_nom',
         p_payload->>'client_tel',
         true,
@@ -1240,9 +1397,12 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'create_reservation' THEN
+    IF v_emp.role NOT IN ('receptionniste', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : réservations Hôtel réservées à la Réception';
+    END IF;
     DECLARE
       v_ch_num text;
-      v_acompte_res integer := COALESCE((p_payload->>'acompte')::integer, 0);
+      v_acompte_res integer := GREATEST(0, COALESCE((p_payload->>'acompte')::integer, 0));
       v_res_mode text := COALESCE(NULLIF(trim(COALESCE(p_payload->>'mode_paiement', '')), ''), 'espèces');
     BEGIN
       INSERT INTO public.reservations (
@@ -1284,6 +1444,9 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'update_reservation_statut' THEN
+    IF v_emp.role NOT IN ('receptionniste', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : réservations Hôtel';
+    END IF;
     UPDATE public.reservations SET statut = p_payload->>'statut'
     WHERE id = (p_payload->>'reservation_id')::uuid AND etablissement_id = p_etab_id;
     IF p_payload->>'statut' = 'ANNULEE' THEN
@@ -1293,6 +1456,9 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'create_table_reservation' THEN
+    IF v_emp.role NOT IN ('serveur', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé pour réserver une table';
+    END IF;
     INSERT INTO public.reservations_tables (
       etablissement_id, client_nom, client_tel, date_reservation,
       heure_reservation, nb_personnes, numero_table, statut, cree_par, notes
@@ -1302,9 +1468,9 @@ BEGIN
       COALESCE(p_payload->>'client_tel', ''),
       (p_payload->>'date_reservation')::date,
       p_payload->>'heure_reservation',
-      COALESCE((p_payload->>'nb_personnes')::integer, 2),
+      GREATEST(1, LEAST(100, COALESCE((p_payload->>'nb_personnes')::integer, 2))),
       p_payload->>'numero_table',
-      COALESCE(NULLIF(p_payload->>'statut', ''), 'EN_ATTENTE'),
+      'EN_ATTENTE',
       COALESCE(NULLIF(p_payload->>'cree_par', ''), v_emp.nom),
       NULLIF(p_payload->>'notes', '')
     );
@@ -1320,6 +1486,9 @@ BEGIN
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'clean_room' THEN
+    IF v_emp.role NOT IN ('menage', 'receptionniste', 'gerant', 'patron') THEN
+      RAISE EXCEPTION 'Accès refusé : réservé au Ménage ou Réception';
+    END IF;
     DECLARE
       v_clean_ch_id uuid := (p_payload->>'chambre_id')::uuid;
       v_clean_task_raw text := COALESCE(p_payload->>'task_id', '');
@@ -1355,8 +1524,8 @@ BEGIN
       p_etab_id,
       p_payload->>'nom',
       COALESCE(NULLIF(p_payload->>'categorie', ''), 'plat'),
-      COALESCE((p_payload->>'prix')::integer, 0),
-      COALESCE((p_payload->>'cout_revient')::integer, 0),
+      GREATEST(0, COALESCE((p_payload->>'prix')::integer, 0)),
+      GREATEST(0, COALESCE((p_payload->>'cout_revient')::integer, 0)),
       NULLIF(p_payload->>'photo_url', ''),
       COALESCE((p_payload->>'est_plat_du_jour')::boolean, false),
       COALESCE((p_payload->>'est_epuise')::boolean, false),
@@ -1377,6 +1546,8 @@ BEGIN
       UPDATE public.menus
       SET est_epuise = COALESCE((p_payload->>'val')::boolean, false)
       WHERE id = (p_payload->>'id')::uuid AND etablissement_id = p_etab_id;
+    ELSE
+      RAISE EXCEPTION 'Champ menu non autorisé';
     END IF;
     RETURN jsonb_build_object('ok', true);
 
@@ -1399,9 +1570,9 @@ BEGIN
       p_payload->>'nom',
       COALESCE(NULLIF(p_payload->>'categorie', ''), 'cuisine'),
       COALESCE(NULLIF(p_payload->>'unite', ''), 'unité'),
-      COALESCE((p_payload->>'quantite')::numeric, 0),
-      COALESCE((p_payload->>'seuil_alerte')::numeric, 5),
-      COALESCE((p_payload->>'prix_achat_unitaire')::integer, 0)
+      GREATEST(0, COALESCE((p_payload->>'quantite')::numeric, 0)),
+      GREATEST(0, COALESCE((p_payload->>'seuil_alerte')::numeric, 5)),
+      GREATEST(0, COALESCE((p_payload->>'prix_achat_unitaire')::integer, 0))
     );
     RETURN jsonb_build_object('ok', true);
 
@@ -1423,9 +1594,9 @@ BEGIN
     ) VALUES (
       p_etab_id,
       (p_payload->>'stock_id')::uuid,
-      (p_payload->>'quantite')::numeric,
-      COALESCE((p_payload->>'prix_achat_unitaire')::integer, 0),
-      COALESCE((p_payload->>'montant_total')::integer, 0),
+      GREATEST(0.01, (p_payload->>'quantite')::numeric),
+      GREATEST(0, COALESCE((p_payload->>'prix_achat_unitaire')::integer, 0)),
+      GREATEST(0, COALESCE((p_payload->>'montant_total')::integer, 0)),
       NULLIF(p_payload->>'fournisseur', ''),
       NULLIF(p_payload->>'note', ''),
       COALESCE(NULLIF(p_payload->>'cree_par', ''), v_emp.nom)
@@ -1459,10 +1630,22 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION public.bootstrap_super_admin(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.bootstrap_super_admin(text) TO authenticated;
+REVOKE ALL ON FUNCTION public.register_patron_establishment(text, text, text, text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.register_patron_establishment(text, text, text, text, text, text) TO authenticated;
+REVOKE ALL ON FUNCTION public.upsert_client_whatsapp(uuid, text, text, text, text, integer, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.upsert_client_whatsapp(uuid, text, text, text, text, integer, text, text) TO authenticated;
+REVOKE ALL ON FUNCTION public.get_active_employees_for_login(text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.get_active_employees_for_login(text) TO anon, authenticated;
+REVOKE ALL ON FUNCTION public.verify_employee_pin_login(text, uuid, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.verify_employee_pin_login(text, uuid, text) TO anon, authenticated;
+REVOKE ALL ON FUNCTION public.employee_get_workspace(uuid, uuid, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.employee_get_workspace(uuid, uuid, text) TO anon, authenticated;
+REVOKE ALL ON FUNCTION public.employee_mutate_workspace(text, uuid, uuid, jsonb, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.employee_mutate_workspace(text, uuid, uuid, jsonb, text) TO anon, authenticated;
+REVOKE ALL ON FUNCTION public.employee_logout(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.employee_logout(text) TO anon, authenticated;
 NOTIFY pgrst, 'reload schema';
 
 -- ----------------------------------------------------------------------------
@@ -1707,7 +1890,10 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 BEGIN
-  IF NEW.statut = 'PAYE' AND lower(NEW.mode_paiement) <> 'essai gratuit' THEN
+  IF NEW.statut = 'PAYE'
+     AND lower(NEW.mode_paiement) <> 'essai gratuit'
+     AND NEW.montant > 0
+     AND NEW.periode_fin > now() THEN
     UPDATE public.etablissements
     SET formule = NEW.formule,
         cycle_abonnement = NEW.cycle,
@@ -1724,6 +1910,81 @@ DROP TRIGGER IF EXISTS trg_activate_on_subscription ON public.abonnements;
 CREATE TRIGGER trg_activate_on_subscription
   AFTER INSERT OR UPDATE ON public.abonnements
   FOR EACH ROW EXECUTE FUNCTION public.activate_establishment_on_subscription();
+
+-- I2. Validation serveur autoritaire des commandes (prix catalogue + bornes)
+CREATE OR REPLACE FUNCTION public.validate_commande_server()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_item jsonb;
+  v_qty integer;
+  v_price numeric;
+  v_auth_price integer;
+  v_auth_cost integer;
+  v_menu_id uuid;
+  v_rebuilt_items jsonb := '[]'::jsonb;
+  v_items_total integer := 0;
+BEGIN
+  IF jsonb_typeof(COALESCE(NEW.items, '[]'::jsonb)) <> 'array'
+     OR jsonb_array_length(COALESCE(NEW.items, '[]'::jsonb)) = 0
+     OR jsonb_array_length(NEW.items) > 100 THEN
+    RAISE EXCEPTION 'Une commande doit contenir entre 1 et 100 articles valides';
+  END IF;
+
+  NEW.frais_livraison := LEAST(GREATEST(COALESCE(NEW.frais_livraison, 0), 0), 500000);
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(NEW.items)
+  LOOP
+    v_qty := COALESCE((v_item->>'quantite')::integer, 0);
+    IF v_qty < 1 OR v_qty > 500 THEN
+      RAISE EXCEPTION 'Quantité article invalide (1 à 500 autorisé)';
+    END IF;
+
+    v_price := COALESCE((v_item->>'prix')::numeric, -1);
+    IF v_price < 0 OR v_price > 50000000 THEN
+      RAISE EXCEPTION 'Prix article invalide ou négatif';
+    END IF;
+
+    v_auth_price := round(v_price)::integer;
+    v_auth_cost := GREATEST(0, COALESCE(round((v_item->>'cout_revient')::numeric)::integer, 0));
+
+    IF COALESCE(v_item->>'menu_id', '') ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+      v_menu_id := (v_item->>'menu_id')::uuid;
+      SELECT m.prix, m.cout_revient
+      INTO v_auth_price, v_auth_cost
+      FROM public.menus m
+      WHERE m.id = v_menu_id
+        AND m.etablissement_id = NEW.etablissement_id
+      LIMIT 1;
+      IF NOT FOUND THEN
+        v_auth_price := round(v_price)::integer;
+      END IF;
+    END IF;
+
+    v_items_total := v_items_total + (v_auth_price * v_qty);
+    v_rebuilt_items := v_rebuilt_items || jsonb_build_array(
+      v_item || jsonb_build_object(
+        'quantite', v_qty,
+        'prix', v_auth_price,
+        'cout_revient', v_auth_cost
+      )
+    );
+  END LOOP;
+
+  NEW.items := v_rebuilt_items;
+  NEW.montant_items := v_items_total;
+  NEW.montant_total := v_items_total + NEW.frais_livraison;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_validate_commande_server ON public.commandes;
+CREATE TRIGGER trg_validate_commande_server
+  BEFORE INSERT ON public.commandes
+  FOR EACH ROW EXECUTE FUNCTION public.validate_commande_server();
 
 -- J. Synchronisation automatique clients_whatsapp sur Commandes / Livraisons / Séjours / Réservations
 CREATE OR REPLACE FUNCTION public.sync_client_whatsapp_from_record()
@@ -1834,6 +2095,25 @@ ALTER TABLE public.menage ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.abonnements ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.clients_whatsapp ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reservations_tables ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.employee_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.login_rate_limits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.security_audit_logs ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "employee_sessions_deny_all" ON public.employee_sessions;
+CREATE POLICY "employee_sessions_deny_all" ON public.employee_sessions
+  FOR ALL USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS "login_rate_limits_deny_all" ON public.login_rate_limits;
+CREATE POLICY "login_rate_limits_deny_all" ON public.login_rate_limits
+  FOR ALL USING (false) WITH CHECK (false);
+
+DROP POLICY IF EXISTS "security_audit_logs_select_sa" ON public.security_audit_logs;
+CREATE POLICY "security_audit_logs_select_sa" ON public.security_audit_logs
+  FOR SELECT USING (public.is_super_admin());
+
+DROP POLICY IF EXISTS "security_audit_logs_no_direct_write" ON public.security_audit_logs;
+CREATE POLICY "security_audit_logs_no_direct_write" ON public.security_audit_logs
+  FOR INSERT WITH CHECK (false);
 
 -- 1. FORMULES : lecture publique authentifiée/anon, modification Super-Admin uniquement
 DROP POLICY IF EXISTS "formules_select_all" ON public.formules;
@@ -1843,16 +2123,40 @@ DROP POLICY IF EXISTS "formules_update_super_admin" ON public.formules;
 CREATE POLICY "formules_update_super_admin" ON public.formules FOR UPDATE
   USING (public.is_super_admin()) WITH CHECK (public.is_super_admin());
 
--- 2. PROFILS
+-- 2. PROFILS (anti-auto-élévation vers super_admin ou autre établissement)
 DROP POLICY IF EXISTS "profils_select" ON public.profils;
 CREATE POLICY "profils_select" ON public.profils FOR SELECT
   USING (id = auth.uid() OR public.is_super_admin() OR etablissement_id = public.get_my_etablissement_id());
 
 DROP POLICY IF EXISTS "profils_update_own" ON public.profils;
 CREATE POLICY "profils_update_own" ON public.profils FOR UPDATE
-  USING (id = auth.uid() OR public.is_super_admin());
+  USING (id = auth.uid() OR public.is_super_admin())
+  WITH CHECK (id = auth.uid() OR public.is_super_admin());
 
--- 3. ETABLISSEMENTS
+CREATE OR REPLACE FUNCTION public.protect_profils_immutable_fields()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF current_user IN ('authenticated', 'anon') AND NOT public.is_super_admin() THEN
+    IF NEW.role IS DISTINCT FROM OLD.role
+       OR NEW.etablissement_id IS DISTINCT FROM OLD.etablissement_id
+       OR NEW.actif IS DISTINCT FROM OLD.actif THEN
+      RAISE EXCEPTION 'Modification non autorisée des champs protégés du profil';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_protect_profils_immutable ON public.profils;
+CREATE TRIGGER trg_protect_profils_immutable
+  BEFORE UPDATE ON public.profils
+  FOR EACH ROW EXECUTE FUNCTION public.protect_profils_immutable_fields();
+
+-- 3. ETABLISSEMENTS (champs abonnement protégés par trigger)
 DROP POLICY IF EXISTS "etab_select" ON public.etablissements;
 CREATE POLICY "etab_select" ON public.etablissements FOR SELECT
   USING (public.is_super_admin() OR id = public.get_my_etablissement_id());
@@ -1862,18 +2166,126 @@ CREATE POLICY "etab_update" ON public.etablissements FOR UPDATE
   USING (public.is_super_admin() OR (id = public.get_my_etablissement_id() AND public.get_my_role() = 'patron'))
   WITH CHECK (public.is_super_admin() OR (id = public.get_my_etablissement_id() AND public.get_my_role() = 'patron'));
 
--- 4. ABONNEMENTS (Patrons peuvent consulter et payer même si expirés pour débloquer)
+CREATE OR REPLACE FUNCTION public.protect_etab_subscription_fields()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF current_user IN ('authenticated', 'anon') AND NOT public.is_super_admin() THEN
+    IF NEW.formule IS DISTINCT FROM OLD.formule
+       OR NEW.cycle_abonnement IS DISTINCT FROM OLD.cycle_abonnement
+       OR NEW.statut_abonnement IS DISTINCT FROM OLD.statut_abonnement
+       OR NEW.est_bloque IS DISTINCT FROM OLD.est_bloque
+       OR NEW.abonnement_fin IS DISTINCT FROM OLD.abonnement_fin
+       OR NEW.essai_debut IS DISTINCT FROM OLD.essai_debut
+       OR NEW.essai_fin IS DISTINCT FROM OLD.essai_fin
+       OR NEW.code_etablissement IS DISTINCT FROM OLD.code_etablissement THEN
+      RAISE EXCEPTION 'Modification directe de l’abonnement ou du code interdite';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_protect_etab_subscription ON public.etablissements;
+CREATE TRIGGER trg_protect_etab_subscription
+  BEFORE UPDATE ON public.etablissements
+  FOR EACH ROW EXECUTE FUNCTION public.protect_etab_subscription_fields();
+
+-- 4. ABONNEMENTS (Seul Super-Admin passe PAYE ; Patron peut soumettre EN_ATTENTE)
 DROP POLICY IF EXISTS "abonnements_select" ON public.abonnements;
 CREATE POLICY "abonnements_select" ON public.abonnements FOR SELECT
   USING (public.is_super_admin() OR etablissement_id = public.get_my_etablissement_id());
 
 DROP POLICY IF EXISTS "abonnements_insert" ON public.abonnements;
 CREATE POLICY "abonnements_insert" ON public.abonnements FOR INSERT
-  WITH CHECK (public.is_super_admin() OR (etablissement_id = public.get_my_etablissement_id() AND public.get_my_role() = 'patron'));
+  WITH CHECK (
+    public.is_super_admin()
+    OR (
+      etablissement_id = public.get_my_etablissement_id()
+      AND public.get_my_role() = 'patron'
+      AND statut = 'EN_ATTENTE'
+    )
+  );
 
 DROP POLICY IF EXISTS "abonnements_update_sa" ON public.abonnements;
 CREATE POLICY "abonnements_update_sa" ON public.abonnements FOR UPDATE
   USING (public.is_super_admin());
+
+-- 5. STORAGE BUCKET & RLS POLICIES (efa-suite-produits)
+DO $$
+BEGIN
+  INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+  VALUES (
+    'efa-suite-produits',
+    'efa-suite-produits',
+    false,
+    8388608,
+    ARRAY['image/jpeg', 'image/png', 'image/webp']
+  )
+  ON CONFLICT (id) DO UPDATE
+  SET public = false,
+      file_size_limit = 8388608,
+      allowed_mime_types = ARRAY['image/jpeg', 'image/png', 'image/webp'];
+
+  DROP POLICY IF EXISTS "storage_efa_select" ON storage.objects;
+  CREATE POLICY "storage_efa_select" ON storage.objects FOR SELECT
+    USING (
+      bucket_id = 'efa-suite-produits'
+      AND (
+        public.is_super_admin()
+        OR owner = auth.uid()
+        OR split_part(name, '/', 1) = public.get_my_etablissement_id()::text
+      )
+    );
+
+  DROP POLICY IF EXISTS "storage_efa_insert" ON storage.objects;
+  CREATE POLICY "storage_efa_insert" ON storage.objects FOR INSERT
+    WITH CHECK (
+      bucket_id = 'efa-suite-produits'
+      AND auth.role() = 'authenticated'
+      AND (
+        public.is_super_admin()
+        OR (
+          split_part(name, '/', 1) = public.get_my_etablissement_id()::text
+          AND public.is_etablissement_actif(public.get_my_etablissement_id())
+        )
+      )
+    );
+
+  DROP POLICY IF EXISTS "storage_efa_update" ON storage.objects;
+  CREATE POLICY "storage_efa_update" ON storage.objects FOR UPDATE
+    USING (
+      bucket_id = 'efa-suite-produits'
+      AND (
+        public.is_super_admin()
+        OR owner = auth.uid()
+        OR (
+          split_part(name, '/', 1) = public.get_my_etablissement_id()::text
+          AND public.get_my_role() IN ('patron', 'gerant')
+        )
+      )
+    );
+
+  DROP POLICY IF EXISTS "storage_efa_delete" ON storage.objects;
+  CREATE POLICY "storage_efa_delete" ON storage.objects FOR DELETE
+    USING (
+      bucket_id = 'efa-suite-produits'
+      AND (
+        public.is_super_admin()
+        OR owner = auth.uid()
+        OR (
+          split_part(name, '/', 1) = public.get_my_etablissement_id()::text
+          AND public.get_my_role() IN ('patron', 'gerant')
+        )
+      )
+    );
+EXCEPTION
+  WHEN insufficient_privilege OR undefined_table THEN
+    NULL;
+END $$;
 
 -- Helper macro logique : Lecture établissement + Écriture uniquement si abonnement actif (non bloqué / non expiré)
 -- Tables opérationnelles : employes, stock, approvisionnements, menus, chambres, reservations, sejours, commandes, paiements, livraisons, menage
@@ -2074,6 +2486,50 @@ BEGIN
 
   ALTER TABLE public.profils ADD CONSTRAINT profils_sexe_check
     CHECK (sexe IN ('homme', 'femme'));
+
+  ALTER TABLE public.menus DROP CONSTRAINT IF EXISTS menus_cout_revient_check;
+  ALTER TABLE public.menus ADD CONSTRAINT menus_cout_revient_check CHECK (cout_revient >= 0);
+
+  ALTER TABLE public.stock DROP CONSTRAINT IF EXISTS stock_quantite_check;
+  ALTER TABLE public.stock ADD CONSTRAINT stock_quantite_check CHECK (quantite >= 0);
+  ALTER TABLE public.stock DROP CONSTRAINT IF EXISTS stock_seuil_check;
+  ALTER TABLE public.stock ADD CONSTRAINT stock_seuil_check CHECK (seuil_alerte >= 0);
+  ALTER TABLE public.stock DROP CONSTRAINT IF EXISTS stock_prix_achat_check;
+  ALTER TABLE public.stock ADD CONSTRAINT stock_prix_achat_check CHECK (prix_achat_unitaire >= 0);
+
+  ALTER TABLE public.approvisionnements DROP CONSTRAINT IF EXISTS appro_prix_check;
+  ALTER TABLE public.approvisionnements ADD CONSTRAINT appro_prix_check CHECK (prix_achat_unitaire >= 0);
+  ALTER TABLE public.approvisionnements DROP CONSTRAINT IF EXISTS appro_montant_check;
+  ALTER TABLE public.approvisionnements ADD CONSTRAINT appro_montant_check CHECK (montant_total >= 0);
+
+  ALTER TABLE public.chambres DROP CONSTRAINT IF EXISTS chambres_prix_check;
+  ALTER TABLE public.chambres ADD CONSTRAINT chambres_prix_check
+    CHECK (prix_heure >= 0 AND prix_nuit >= 0 AND prix_journee >= 0);
+
+  ALTER TABLE public.reservations DROP CONSTRAINT IF EXISTS reservations_acompte_check;
+  ALTER TABLE public.reservations ADD CONSTRAINT reservations_acompte_check CHECK (acompte >= 0);
+
+  ALTER TABLE public.sejours DROP CONSTRAINT IF EXISTS sejours_values_check;
+  ALTER TABLE public.sejours ADD CONSTRAINT sejours_values_check CHECK (
+    nb_personnes BETWEEN 1 AND 20
+    AND duree_prevue BETWEEN 1 AND 365
+    AND prix_unitaire >= 0
+    AND montant_chambre >= 0
+    AND supplement_prolongation >= 0
+    AND acompte_verse >= 0
+  );
+
+  ALTER TABLE public.livraisons DROP CONSTRAINT IF EXISTS livraisons_montants_check;
+  ALTER TABLE public.livraisons ADD CONSTRAINT livraisons_montants_check
+    CHECK (frais_livraison >= 0 AND montant_a_encaisser >= 0);
+
+  ALTER TABLE public.reservations_tables DROP CONSTRAINT IF EXISTS res_tables_nb_check;
+  ALTER TABLE public.reservations_tables ADD CONSTRAINT res_tables_nb_check
+    CHECK (nb_personnes BETWEEN 1 AND 100);
+
+  ALTER TABLE public.commandes DROP CONSTRAINT IF EXISTS commandes_montants_check;
+  ALTER TABLE public.commandes ADD CONSTRAINT commandes_montants_check
+    CHECK (montant_items >= 0 AND frais_livraison >= 0 AND montant_total >= 0);
 END $$;
 
 -- ----------------------------------------------------------------------------

@@ -24,6 +24,15 @@ import {
 } from '../types/efa';
 import {LanguageSwitcher, useI18n, type AppLang} from '../i18n/I18nContext';
 import {PWAInstallBanner, PWAInstallButton, PWAInstallHeroButton} from './PWAComponents';
+import {
+  checkRateLimit,
+  EmployeePinSchema,
+  PatronLoginSchema,
+  PatronRegisterSchema,
+  resetRateLimit,
+  sanitizeText,
+  validateWithSchema,
+} from '../lib/security';
 
 export interface EmployeeLoginCandidate {
   id: string;
@@ -163,15 +172,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const handlePatronLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setError(null);
     setInfo(null);
+
+    const rl = checkRateLimit('patron_login', 5, 300_000);
+    if (!rl.allowed) {
+      setError(`Trop de tentatives. Réessayez dans ${Math.ceil(rl.retryAfterSec / 60)} min (${rl.retryAfterSec}s).`);
+      return;
+    }
+
+    const valid = validateWithSchema(PatronLoginSchema, {
+      email: email.trim(),
+      password,
+    });
+    if (!valid.ok) {
+      setError(valid.error);
+      return;
+    }
+
+    setLoading(true);
     try {
       const {error: authErr} = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password,
+        email: valid.data.email,
+        password: valid.data.password,
       });
       if (authErr) throw authErr;
+      resetRateLimit('patron_login');
       await onAuthComplete();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erreur de connexion');
@@ -182,15 +208,37 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const handlePatronRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setError(null);
     setInfo(null);
+
+    const rl = checkRateLimit('patron_register', 3, 300_000);
+    if (!rl.allowed) {
+      setError(`Trop de tentatives d’inscription. Patientez ${rl.retryAfterSec}s.`);
+      return;
+    }
+
+    const valid = validateWithSchema(PatronRegisterSchema, {
+      email: (email || pendingUserEmail || '').trim(),
+      password: pendingUserId ? 'ValidAuth1!' : password,
+      nom_etab: sanitizeText(nomEtab, 120),
+      nom_patron: sanitizeText(nom, 120),
+      telephone: sanitizeText(telephone, 30),
+      ville: sanitizeText(ville, 80),
+      formule: selectedFormule,
+      sexe,
+    });
+    if (!valid.ok) {
+      setError(valid.error);
+      return;
+    }
+
+    setLoading(true);
     try {
       let uid = pendingUserId;
       if (!uid) {
         const {data, error: signUpErr} = await supabase.auth.signUp({
-          email: email.trim(),
-          password,
+          email: valid.data.email,
+          password: valid.data.password,
         });
         if (signUpErr) throw signUpErr;
         if (!data.session) {
@@ -204,15 +252,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
 
       const baseParams = {
-        p_nom_etab: nomEtab.trim(),
-        p_nom_patron: nom.trim(),
-        p_telephone: telephone.trim(),
-        p_ville: ville.trim(),
-        p_formule: selectedFormule,
+        p_nom_etab: valid.data.nom_etab,
+        p_nom_patron: valid.data.nom_patron,
+        p_telephone: valid.data.telephone,
+        p_ville: valid.data.ville,
+        p_formule: valid.data.formule,
       };
       let {error: rpcErr} = await supabase.rpc('register_patron_establishment', {
         ...baseParams,
-        p_sexe: sexe,
+        p_sexe: valid.data.sexe,
       });
       if (rpcErr && /p_sexe|function|signature|could not find/i.test(rpcErr.message || '')) {
         const retry = await supabase.rpc('register_patron_establishment', baseParams);
@@ -220,10 +268,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
       if (rpcErr) throw rpcErr;
       try {
-        if (uid) localStorage.setItem(`efa_user_sexe_${uid}`, sexe);
+        if (uid) localStorage.setItem(`efa_user_sexe_${uid}`, valid.data.sexe);
       } catch {
         // Ignore
       }
+      resetRateLimit('patron_register');
       await onAuthComplete();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erreur lors de la création de l’établissement');
@@ -234,25 +283,38 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const handleEmployeePinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!codeEtab.trim()) {
-      setError('Veuillez saisir le code de votre établissement.');
+    const cleanCode = codeEtab.trim().toUpperCase();
+    const valid = validateWithSchema(EmployeePinSchema, {
+      codeEtab: cleanCode,
+      employeId: selectedEmp?.id || null,
+      pin: pinCode.trim(),
+    });
+    if (!valid.ok) {
+      setError(valid.error);
       return;
     }
-    if (!/^\d{4}$/.test(pinCode.trim())) {
-      setError('Entrez votre code PIN à 4 chiffres.');
+
+    const rlKey = `emp_pin_${cleanCode}`;
+    const rl = checkRateLimit(rlKey, 5, 300_000);
+    if (!rl.allowed) {
+      setError(`Trop de tentatives PIN erronées. Compte verrouillé pour ${rl.retryAfterSec}s.`);
+      setPinCode('');
       return;
     }
+
     setLoading(true);
     setError(null);
     try {
       const res = await onEmployeePinLogin({
-        codeEtab: codeEtab.trim().toUpperCase(),
-        employeId: selectedEmp?.id || null,
-        pin: pinCode.trim(),
+        codeEtab: valid.data.codeEtab,
+        employeId: valid.data.employeId || null,
+        pin: valid.data.pin,
       });
       if (!res || !res.ok) {
         setError(res?.error || 'PIN ou identifiant incorrect');
         setPinCode('');
+      } else {
+        resetRateLimit(rlKey);
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'PIN ou identifiant incorrect');

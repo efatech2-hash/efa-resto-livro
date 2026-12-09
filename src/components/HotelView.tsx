@@ -55,6 +55,16 @@ import {
   buildWhatsAppDirectUrl,
   openWhatsAppUrl,
 } from '../utils/whatsappClients';
+import {
+  ChambreSchema,
+  CheckInSchema,
+  checkRateLimit,
+  ReservationSchema,
+  sanitizeImageUrl,
+  sanitizeText,
+  validateImageUploadFile,
+  validateWithSchema,
+} from '../lib/security';
 
 export const ROOM_TYPE_DEFAULT_HOURLY_RATE: Record<Chambre['type_chambre'], number> = {
   Ventilateur: 3000,
@@ -356,17 +366,33 @@ export const HotelView: React.FC<HotelViewProps> = ({
     return {todayTotal, allTimeTotal};
   }, [hotelPaiements]);
 
-  const handleRoomPhotoSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleRoomPhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
 
+    const rl = checkRateLimit('upload_room_photo', 20, 60_000);
+    if (!rl.allowed) {
+      setFeedback(`Trop d’imports d’images. Patientez ${rl.retryAfterSec}s.`);
+      return;
+    }
+
+    const check = await validateImageUploadFile(file);
+    if (!check.ok) {
+      setFeedback(check.error);
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
       const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!rawDataUrl) return;
+      const safeRaw = sanitizeImageUrl(rawDataUrl);
+      if (!safeRaw) {
+        setFeedback('Format image non autorisé.');
+        return;
+      }
       const img = new Image();
-      img.onerror = () => setRoomPhoto(rawDataUrl);
+      img.onerror = () => setFeedback('Impossible de décoder cette image.');
       img.onload = () => {
         try {
           const maxDim = 720;
@@ -385,17 +411,17 @@ export const HotelView: React.FC<HotelViewProps> = ({
           canvas.height = height;
           const ctx = canvas.getContext('2d');
           if (!ctx) {
-            setRoomPhoto(rawDataUrl);
+            setRoomPhoto(safeRaw);
             return;
           }
           ctx.drawImage(img, 0, 0, width, height);
           const compressed = canvas.toDataURL('image/jpeg', 0.8);
-          setRoomPhoto(compressed || rawDataUrl);
+          setRoomPhoto(sanitizeImageUrl(compressed) || safeRaw);
         } catch {
-          setRoomPhoto(rawDataUrl);
+          setRoomPhoto(safeRaw);
         }
       };
-      img.src = rawDataUrl;
+      img.src = safeRaw;
     };
     reader.readAsDataURL(file);
   };
@@ -420,15 +446,24 @@ export const HotelView: React.FC<HotelViewProps> = ({
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) return;
-    const res = await onCreateChambre({
+    const candidate = {
       etablissement_id: etab.id,
-      numero: roomNum.trim(),
+      numero: sanitizeText(roomNum, 20),
       type_chambre: roomType,
-      prix_heure: prixHeure,
-      prix_nuit: prixNuit,
-      prix_journee: prixJournee,
-      statut: 'LIBRE',
-      photo_url: roomPhoto || null,
+      prix_heure: Math.round(Number(prixHeure)),
+      prix_nuit: Math.round(Number(prixNuit)),
+      prix_journee: Math.round(Number(prixJournee)),
+      statut: 'LIBRE' as const,
+      photo_url: sanitizeImageUrl(roomPhoto),
+    };
+    const valid = validateWithSchema(ChambreSchema, candidate);
+    if (!valid.ok) {
+      setFeedback(valid.error);
+      return;
+    }
+    const res = await onCreateChambre({
+      ...valid.data,
+      photo_url: valid.data.photo_url ?? null,
     });
     if (!res.ok) {
       setFeedback(res.error || 'Erreur création chambre');
@@ -437,7 +472,7 @@ export const HotelView: React.FC<HotelViewProps> = ({
     setShowNewRoom(false);
     setRoomNum('');
     setRoomPhoto('');
-    setFeedback(`Chambre ${roomNum} créée.`);
+    setFeedback(`Chambre ${valid.data.numero} créée.`);
   };
 
   const computeCheckInPrice = () => {
@@ -479,25 +514,35 @@ export const HotelView: React.FC<HotelViewProps> = ({
       ? montantChambre
       : 0;
 
-    const cleanPieceNum = pieceNumero.trim();
-    const res = await onCheckIn({
+    const cleanPieceNum = sanitizeText(pieceNumero, 60);
+    const cleanClientNom = sanitizeText(clientNom, 120);
+    const cleanClientTel = sanitizeText(clientTel, 30);
+    const payload = {
       etablissement_id: etab.id,
       chambre_id: checkInRoom.id,
       chambre_numero: checkInRoom.numero,
-      client_nom: clientNom.trim(),
-      client_tel: clientTel.trim(),
+      client_nom: cleanClientNom,
+      client_tel: cleanClientTel,
       piece_identite: `${pieceType} ${cleanPieceNum}`,
       piece_type: pieceType,
       piece_numero: cleanPieceNum,
-      nb_personnes: nbPers,
+      nb_personnes: Math.round(Number(nbPers)),
       type_sejour: typeSejour,
-      duree_prevue: duree,
+      duree_prevue: Math.round(Number(duree)),
       prix_unitaire: unit,
       montant_chambre: montantChambre,
       acompte_verse: effectiveAcompte,
       heure_arrivee: now.toISOString(),
       heure_depart_prevue: depart.toISOString(),
       receptionniste_nom: operatorName,
+    };
+    const valid = validateWithSchema(CheckInSchema, payload);
+    if (!valid.ok) {
+      setFeedback(valid.error);
+      return;
+    }
+    const res = await onCheckIn({
+      ...payload,
       reservation_id: linkedReservation?.id || null,
       paiement_immediat_mode: !linkedReservation && checkInPayNow ? checkInPayMode : null,
     });
@@ -606,18 +651,24 @@ export const HotelView: React.FC<HotelViewProps> = ({
       setFeedback('L’acompte est obligatoire pour enregistrer une réservation à l’avance.');
       return;
     }
-    const res = await onCreateReservation({
+    const resPayload = {
       etablissement_id: etab.id,
       chambre_id: resRoomId,
-      client_nom: resNom.trim(),
-      client_tel: resTel.trim(),
+      client_nom: sanitizeText(resNom, 120),
+      client_tel: sanitizeText(resTel, 30),
       date_arrivee: new Date(resArrivee).toISOString(),
       date_depart: new Date(resDepart).toISOString(),
       type_sejour: resType,
-      acompte: resAcompte,
+      acompte: Math.round(Number(resAcompte)),
       notes: null,
       mode_paiement: resPayMode,
-    });
+    };
+    const validRes = validateWithSchema(ReservationSchema, resPayload);
+    if (!validRes.ok) {
+      setFeedback(validRes.error);
+      return;
+    }
+    const res = await onCreateReservation(resPayload);
     if (!res.ok) {
       setFeedback(res.error || 'Erreur réservation');
       return;
@@ -1006,9 +1057,9 @@ export const HotelView: React.FC<HotelViewProps> = ({
                   >
                     <div>
                       <div className="aspect-[16/9] w-full bg-stone-100 relative">
-                        {ch.photo_url ? (
+                        {sanitizeImageUrl(ch.photo_url) ? (
                           <img
-                            src={ch.photo_url}
+                            src={sanitizeImageUrl(ch.photo_url) || ''}
                             alt={`Chambre ${ch.numero}`}
                             referrerPolicy="no-referrer"
                             className="w-full h-full object-cover"
@@ -1676,16 +1727,16 @@ export const HotelView: React.FC<HotelViewProps> = ({
               <input
                 ref={cameraInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp"
                 capture="environment"
-                onChange={handleRoomPhotoSelect}
+                onChange={(e) => void handleRoomPhotoSelect(e)}
                 className="hidden"
               />
               <input
                 ref={galleryInputRef}
                 type="file"
-                accept="image/*"
-                onChange={handleRoomPhotoSelect}
+                accept="image/jpeg,image/png,image/webp"
+                onChange={(e) => void handleRoomPhotoSelect(e)}
                 className="hidden"
               />
               <div className="grid grid-cols-2 gap-2">
@@ -1706,10 +1757,10 @@ export const HotelView: React.FC<HotelViewProps> = ({
                   Importer
                 </button>
               </div>
-              {roomPhoto && (
+              {sanitizeImageUrl(roomPhoto) && (
                 <div className="relative rounded-xl overflow-hidden border border-stone-200 aspect-[16/9] bg-stone-100">
                   <img
-                    src={roomPhoto}
+                    src={sanitizeImageUrl(roomPhoto) || ''}
                     alt="Aperçu chambre"
                     className="w-full h-full object-cover"
                   />

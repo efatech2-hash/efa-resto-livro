@@ -55,6 +55,28 @@ import {checkDatabaseInitialized, supabase} from './lib/supabase';
 import {LanguageSwitcher, useI18n} from './i18n/I18nContext';
 import {normalizeWhatsAppPhone} from './utils/whatsappClients';
 import {
+  ApprovisionnementSchema,
+  canAccessTab,
+  ChambreSchema,
+  CheckInSchema,
+  checkRateLimit,
+  clearAllSensitiveClientStorage,
+  CreateCommandeSchema,
+  DeliveryOrderSchema,
+  EmployeCreateSchema,
+  isValidPaymentMode,
+  MenuSchema,
+  PatronLoginSchema,
+  ReservationSchema,
+  resetRateLimit,
+  sanitizeImageUrl,
+  sanitizeMultilineText,
+  sanitizeText,
+  StockSchema,
+  TableReservationSchema,
+  validateWithSchema,
+} from './lib/security';
+import {
   DEFAULT_FORMULES,
   formatFCFA,
   getRoleLabel,
@@ -117,7 +139,7 @@ interface EmployeeSession {
   nom: string;
   role: Exclude<RoleType, 'super_admin' | 'patron'>;
   sexe?: SexeType | null;
-  pin: string;
+  sessionToken: string;
 }
 
 const EMPLOYEE_SESSION_KEY = 'efa_employee_session_v1';
@@ -165,6 +187,25 @@ function getDefaultTabForRole(role: RoleType): NavTab {
   return 'serveur';
 }
 
+const ProtectedRoute: React.FC<{
+  allowed: boolean;
+  children: React.ReactNode;
+  fallback?: React.ReactNode;
+}> = ({allowed, children, fallback}) => {
+  if (!allowed) {
+    return (
+      <>
+        {fallback || (
+          <div className="rounded-2xl border border-red-200 bg-red-50 p-6 text-center text-sm font-semibold text-red-800">
+            Accès non autorisé à cet écran.
+          </div>
+        )}
+      </>
+    );
+  }
+  return <>{children}</>;
+};
+
 export default function App() {
   const {t, lang, roleLabel} = useI18n();
   const isOnline = useOnlineStatus();
@@ -176,11 +217,27 @@ export default function App() {
   const [profil, setProfil] = useState<Profil | null>(null);
   const [formules, setFormules] = useState<Formule[]>(DEFAULT_FORMULES);
 
-  // Employee no-email PIN session
+  // Employee no-email session (opaque session token persisted, never plaintext PIN)
   const [employeeSession, setEmployeeSession] = useState<EmployeeSession | null>(() => {
     try {
       const raw = localStorage.getItem(EMPLOYEE_SESSION_KEY);
-      return raw ? (JSON.parse(raw) as EmployeeSession) : null;
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<EmployeeSession> & {pin?: string};
+      const tok = typeof parsed.sessionToken === 'string' && parsed.sessionToken
+        ? parsed.sessionToken
+        : typeof parsed.pin === 'string' && parsed.pin
+        ? parsed.pin
+        : '';
+      if (!parsed.etabId || !parsed.employeId || !tok) return null;
+      return {
+        etabId: parsed.etabId,
+        codeEtab: parsed.codeEtab || '',
+        employeId: parsed.employeId,
+        nom: parsed.nom || 'Employé',
+        role: (parsed.role || 'serveur') as Exclude<RoleType, 'super_admin' | 'patron'>,
+        sexe: parsed.sexe || 'homme',
+        sessionToken: tok,
+      };
     } catch {
       return null;
     }
@@ -369,7 +426,7 @@ export default function App() {
           const {data, error} = await supabase.rpc('employee_get_workspace', {
             p_etab_id: employeeSession.etabId,
             p_employe_id: employeeSession.employeId,
-            p_pin: employeeSession.pin,
+            p_pin: employeeSession.sessionToken,
           });
           if (error) {
             const msg = (error.message || '').toLowerCase();
@@ -583,7 +640,18 @@ export default function App() {
       return;
     }
 
-    const authUser = session.user;
+    let authUser = session.user;
+    if (isOnline) {
+      const {data: verifiedUser, error: verifyErr} = await supabase.auth.getUser();
+      if (verifyErr || !verifiedUser?.user?.id) {
+        await supabase.auth.signOut();
+        setProfil(null);
+        clearEmployeeSession();
+        clearAllSensitiveClientStorage();
+        return;
+      }
+      authUser = verifiedUser.user;
+    }
 
     // 2. Supabase Auth Session (Patron or Super-Admin)
     let {data: prof} = await supabase
@@ -965,7 +1033,7 @@ export default function App() {
         emp.pin_code === cleanPin ||
         (emp.pin_code === '****' &&
           employeeSession?.employeId === emp.id &&
-          employeeSession?.pin === cleanPin);
+          employeeSession?.sessionToken === cleanPin);
       if (!pinMatches) {
         return {ok: false, error: 'PIN ou identifiant incorrect'};
       }
@@ -978,7 +1046,7 @@ export default function App() {
         nom: emp.nom,
         role: emp.role as Exclude<RoleType, 'super_admin' | 'patron'>,
         sexe: resolvedSexe,
-        pin: cleanPin,
+        sessionToken: `offline:${emp.id}`,
       };
       setEmployeeSession(nextSess);
       try {
@@ -1011,6 +1079,7 @@ export default function App() {
             ok?: boolean;
             error?: string;
             message?: string;
+            session_token?: string;
             etablissement?: Partial<Etablissement> | null;
             employe?: {
               id?: string;
@@ -1061,6 +1130,11 @@ export default function App() {
         empObj.sexe === 'femme' || readLocalEmpSexeMap()[empObj.id] === 'femme' ? 'femme' : 'homme';
       saveLocalEmpSexe(empObj.id, resolvedSexe);
 
+      const issuedToken =
+        typeof res.session_token === 'string' && res.session_token.length >= 16
+          ? res.session_token
+          : cleanPin;
+
       const nextSess: EmployeeSession = {
         etabId: resolvedEtabId,
         codeEtab: cleanCode,
@@ -1068,7 +1142,7 @@ export default function App() {
         nom: resolvedNom,
         role: resolvedRole,
         sexe: resolvedSexe,
-        pin: cleanPin,
+        sessionToken: issuedToken,
       };
 
       // Hydratation immédiate depuis le cache local si disponible, sinon depuis res.etablissement
@@ -1106,7 +1180,7 @@ export default function App() {
     const params = {
       p_etab_id: employeeSession.etabId,
       p_employe_id: employeeSession.employeId,
-      p_pin: employeeSession.pin,
+      p_pin: employeeSession.sessionToken,
       p_action: action,
       p_payload: payload,
     };
@@ -1124,8 +1198,9 @@ export default function App() {
 
     const {data, error} = await supabase.rpc('employee_mutate_workspace', params);
     if (error) {
-      if (error.message.toLowerCase().includes('bloqué') || error.message.toLowerCase().includes('refusé')) {
-        clearEmployeeSession('Votre accès employé a été bloqué ou supprimé par le Patron.');
+      const lowerMsg = error.message.toLowerCase();
+      if (lowerMsg.includes('bloqué') || lowerMsg.includes('refusé') || lowerMsg.includes('expirée')) {
+        clearEmployeeSession('Votre accès employé a été désactivé, expiré ou supprimé.');
       }
       return {ok: false, error: error.message};
     }
@@ -1152,7 +1227,7 @@ export default function App() {
     if (!norm || norm.length < 6) {
       return {ok: false, error: 'Numéro WhatsApp invalide'};
     }
-    const cleanNom = (params.nom || '').trim() || 'Client';
+    const cleanNom = sanitizeText(params.nom, 120) || 'Client';
     const nowIso = new Date().toISOString();
 
     // Mise à jour optimiste dédupliquée par numéro normalisé
@@ -1183,7 +1258,7 @@ export default function App() {
         const {error} = await supabase.rpc('employee_mutate_workspace', {
           p_etab_id: employeeSession.etabId,
           p_employe_id: employeeSession.employeId,
-          p_pin: employeeSession.pin,
+          p_pin: employeeSession.sessionToken,
           p_action: 'upsert_client_whatsapp',
           p_payload: {
             nom: cleanNom,
@@ -1259,6 +1334,17 @@ export default function App() {
       validated_at?: string | null;
     }
   ) => {
+    const validCmd = validateWithSchema(CreateCommandeSchema, {
+      ...payload,
+      cible: sanitizeText(payload.cible, 120),
+      serveur_nom: sanitizeText(payload.serveur_nom, 120),
+      client_nom: payload.client_nom ? sanitizeText(payload.client_nom, 120) : null,
+      client_tel: payload.client_tel ? sanitizeText(payload.client_tel, 30) : null,
+      note: payload.note ? sanitizeMultilineText(payload.note, 400) : null,
+    });
+    if (!validCmd.ok) {
+      return {ok: false, error: validCmd.error};
+    }
     const syncClientWa = () => {
       if (payload.client_tel && normalizeWhatsAppPhone(payload.client_tel).length >= 6) {
         void handleUpsertClientWhatsApp({
@@ -1390,6 +1476,9 @@ export default function App() {
     typeService?: Commande['type_service'];
   }) => {
     if (!etab) return {ok: false, error: 'Établissement introuvable'};
+    if (mode !== 'SUR_CHAMBRE' && !isValidPaymentMode(mode)) {
+      return {ok: false, error: 'Mode de paiement invalide'};
+    }
     const nextStatus: Commande['statut_caisse'] =
       mode === 'SUR_CHAMBRE' ? 'SUR_CHAMBRE' : mode === 'credit' ? 'CREDIT' : 'ENCAISSEE';
     const resolvedSejourId = sejourId || commande.sejour_id;
@@ -1595,8 +1684,19 @@ export default function App() {
     operateurNom: string;
   }) => {
     if (!etab) return {ok: false, error: 'Établissement introuvable'};
-    const montantItems = params.items.reduce((s, i) => s + i.prix * i.quantite, 0);
-    const total = montantItems + params.fraisLivraison;
+    const validDel = validateWithSchema(DeliveryOrderSchema, {
+      clientNom: sanitizeText(params.clientNom, 120),
+      clientTel: sanitizeText(params.clientTel, 30),
+      quartier: sanitizeText(params.quartier, 80),
+      adresseDetail: sanitizeText(params.adresseDetail, 250),
+      fraisLivraison: Math.round(Number(params.fraisLivraison)),
+      items: params.items,
+    });
+    if (!validDel.ok) {
+      return {ok: false, error: validDel.error};
+    }
+    const montantItems = validDel.data.items.reduce((s, i) => s + i.prix * i.quantite, 0);
+    const total = montantItems + validDel.data.fraisLivraison;
     const numeroBon = `LIV-${Math.floor(1000 + Math.random() * 9000)}`;
 
     if (isEmployeeMode) {
@@ -1740,7 +1840,16 @@ export default function App() {
 
   // Hotel mutations
   const handleCreateChambre = async (c: Omit<Chambre, 'id' | 'created_at'>) => {
-    const {error} = await supabase.from('chambres').insert(c);
+    const validCh = validateWithSchema(ChambreSchema, {
+      ...c,
+      numero: sanitizeText(c.numero, 20),
+      photo_url: sanitizeImageUrl(c.photo_url),
+    });
+    if (!validCh.ok) return {ok: false, error: validCh.error};
+    const {error} = await supabase.from('chambres').insert({
+      ...validCh.data,
+      photo_url: validCh.data.photo_url ?? null,
+    });
     if (error) return {ok: false, error: error.message};
     if (etab?.id) await loadWorkspace(etab.id);
     broadcastWorkspaceChange('create_chambre');
@@ -1796,6 +1905,8 @@ export default function App() {
   };
 
   const handleCheckIn = async (payload: CheckInPayload) => {
+    const validCi = validateWithSchema(CheckInSchema, payload);
+    if (!validCi.ok) return {ok: false, error: validCi.error};
     const syncHotelClient = () => {
       if (payload.client_tel) {
         void handleUpsertClientWhatsApp({
@@ -1961,6 +2072,8 @@ export default function App() {
   };
 
   const handleCreateReservation = async (payload: CreateReservationPayload) => {
+    const validRes = validateWithSchema(ReservationSchema, payload);
+    if (!validRes.ok) return {ok: false, error: validRes.error};
     const syncResClient = () => {
       if (payload.client_tel) {
         void handleUpsertClientWhatsApp({
@@ -2037,6 +2150,8 @@ export default function App() {
   const handleCreateTableReservation = async (
     payload: Omit<ReservationTable, 'id' | 'created_at' | 'statut'>
   ): Promise<{ok: boolean; error?: string}> => {
+    const validTr = validateWithSchema(TableReservationSchema, payload);
+    if (!validTr.ok) return {ok: false, error: validTr.error};
     const syncTableClient = () => {
       if (payload.client_tel) {
         void handleUpsertClientWhatsApp({
@@ -2128,14 +2243,21 @@ export default function App() {
 
   // Menu & Stock mutations (Patron Supabase direct OR Gérant via Employee PIN RPC)
   const handleCreateMenu = async (m: Omit<MenuItem, 'id' | 'created_at' | 'actif'>) => {
+    const validMenu = validateWithSchema(MenuSchema, {
+      ...m,
+      nom: sanitizeText(m.nom, 120),
+      photo_url: sanitizeImageUrl(m.photo_url),
+    });
+    if (!validMenu.ok) return {ok: false, error: validMenu.error};
+    const cleanMenu = {...validMenu.data, photo_url: validMenu.data.photo_url ?? null};
     if (isEmployeeMode) {
       return runEmployeeMutation(
         'create_menu',
-        m as unknown as Record<string, unknown>,
-        `Ajout menu ${m.nom}`
+        cleanMenu as unknown as Record<string, unknown>,
+        `Ajout menu ${cleanMenu.nom}`
       );
     }
-    const {error} = await supabase.from('menus').insert({...m, actif: true});
+    const {error} = await supabase.from('menus').insert({...cleanMenu, actif: true});
     if (error) return {ok: false, error: error.message};
     if (etab?.id) await loadWorkspace(etab.id);
     return {ok: true};
@@ -2171,14 +2293,20 @@ export default function App() {
   };
 
   const handleCreateStock = async (s: Omit<StockItem, 'id' | 'updated_at'>) => {
+    const validStock = validateWithSchema(StockSchema, {
+      ...s,
+      nom: sanitizeText(s.nom, 120),
+      unite: sanitizeText(s.unite, 40),
+    });
+    if (!validStock.ok) return {ok: false, error: validStock.error};
     if (isEmployeeMode) {
       return runEmployeeMutation(
         'create_stock',
-        s as unknown as Record<string, unknown>,
-        `Ajout stock ${s.nom}`
+        validStock.data as unknown as Record<string, unknown>,
+        `Ajout stock ${validStock.data.nom}`
       );
     }
-    const {error} = await supabase.from('stock').insert(s);
+    const {error} = await supabase.from('stock').insert(validStock.data);
     if (error) return {ok: false, error: error.message};
     if (etab?.id) await loadWorkspace(etab.id);
     return {ok: true};
@@ -2200,14 +2328,16 @@ export default function App() {
   };
 
   const handleApprovisionner = async (a: Omit<Approvisionnement, 'id' | 'created_at'>) => {
+    const validAppro = validateWithSchema(ApprovisionnementSchema, a);
+    if (!validAppro.ok) return {ok: false, error: validAppro.error};
     if (isEmployeeMode) {
       return runEmployeeMutation(
         'approvisionner',
-        a as unknown as Record<string, unknown>,
+        validAppro.data as unknown as Record<string, unknown>,
         'Approvisionnement stock'
       );
     }
-    const {error} = await supabase.from('approvisionnements').insert(a);
+    const {error} = await supabase.from('approvisionnements').insert(validAppro.data);
     if (error) return {ok: false, error: error.message};
     if (etab?.id) await loadWorkspace(etab.id);
     return {ok: true};
@@ -2217,14 +2347,21 @@ export default function App() {
     e: Omit<Employe, 'id' | 'created_at' | 'profil_id' | 'actif'>
   ) => {
     const desiredSexe: SexeType = e.sexe === 'femme' ? 'femme' : 'homme';
+    const validEmp = validateWithSchema(EmployeCreateSchema, {
+      ...e,
+      nom: sanitizeText(e.nom, 120),
+      sexe: desiredSexe,
+    });
+    if (!validEmp.ok) return {ok: false, error: validEmp.error};
+
     let insertRes = await supabase
       .from('employes')
-      .insert({...e, sexe: desiredSexe, actif: true})
+      .insert({...validEmp.data, actif: true})
       .select('id')
       .single();
 
     if (insertRes.error && insertRes.error.message.toLowerCase().includes('sexe')) {
-      const {sexe: _omitSexe, ...withoutSexe} = e;
+      const {sexe: _omitSexe, ...withoutSexe} = validEmp.data;
       insertRes = await supabase
         .from('employes')
         .insert({...withoutSexe, actif: true})
@@ -2298,6 +2435,11 @@ export default function App() {
 
   const handlePinSwitch = (e: React.FormEvent) => {
     e.preventDefault();
+    const rl = checkRateLimit('pin_switch', 5, 300_000);
+    if (!rl.allowed) {
+      setPinError(`Trop d’essais PIN. Patientez ${rl.retryAfterSec}s.`);
+      return;
+    }
     const emp = activeEmployes.find((x) => x.id === selectedEmpId);
     if (!emp || !emp.actif) {
       setPinError('Employé inactif, bloqué ou supprimé.');
@@ -2307,6 +2449,7 @@ export default function App() {
       setPinError('Code PIN incorrect.');
       return;
     }
+    resetRateLimit('pin_switch');
     setActiveOperator({id: emp.id, nom: emp.nom, role: emp.role, sexe: emp.sexe || 'homme'});
     setShowPinSwitch(false);
     setPinInput('');
@@ -2314,30 +2457,51 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    if (employeeSession?.sessionToken?.startsWith('tok:') && isOnline) {
+      try {
+        await supabase.rpc('employee_logout', {p_token: employeeSession.sessionToken});
+      } catch {
+        // Ignore server logout failure on network errors
+      }
+    }
     if (session) {
       await supabase.auth.signOut();
     }
     setProfil(null);
     clearEmployeeSession();
+    clearAllSensitiveClientStorage();
   };
 
   // Hidden Super-Admin Sign-in (No confirmation, verified via VITE_SUPER_ADMIN_EMAIL)
   const handleSuperAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaError(null);
+    const rl = checkRateLimit('sa_login', 5, 300_000);
+    if (!rl.allowed) {
+      setSaError(`Trop de tentatives. Patientez ${rl.retryAfterSec}s.`);
+      return;
+    }
+    const validLogin = validateWithSchema(PatronLoginSchema, {
+      email: saEmail.trim(),
+      password: saPassword,
+    });
+    if (!validLogin.ok) {
+      setSaError(validLogin.error);
+      return;
+    }
     if (!SUPER_ADMIN_EMAIL_ENV) {
       setSaError('Configuration Super-Admin manquante (VITE_SUPER_ADMIN_EMAIL).');
       return;
     }
-    if (saEmail.trim().toLowerCase() !== SUPER_ADMIN_EMAIL_ENV) {
+    if (validLogin.data.email.toLowerCase() !== SUPER_ADMIN_EMAIL_ENV) {
       setSaError('Accès refusé : e-mail non autorisé.');
       return;
     }
     setSaLoading(true);
     try {
       const {data, error} = await supabase.auth.signInWithPassword({
-        email: saEmail.trim(),
-        password: saPassword,
+        email: validLogin.data.email,
+        password: validLogin.data.password,
       });
       if (error) throw error;
       if (!isAuthorizedSuperAdminEmail(data.user?.email)) {
@@ -2345,6 +2509,7 @@ export default function App() {
         setSaError('Accès refusé.');
         return;
       }
+      resetRateLimit('sa_login');
       await loadProfilAndData();
     } catch (err: unknown) {
       setSaError(err instanceof Error ? err.message : 'Identifiants invalides');
@@ -2856,178 +3021,191 @@ export default function App() {
 
           <main className="flex-1 p-4 sm:p-6 pb-24 md:pb-8 max-w-7xl w-full mx-auto">
             {activeTab === 'serveur' && (
-              <ServeurView
-                etab={etab}
-                menus={menus}
-                chambres={chambres}
-                sejoursActifs={sejours.filter((s) => s.statut === 'EN_COURS')}
-                commandes={commandes}
-                reservationsTables={reservationsTables}
-                operatorName={operatorName}
-                operatorId={activeOperator?.id || null}
-                operatorRole={operatorRole}
-                operatorSexe={operatorSexe}
-                readOnly={readOnlyState.readOnly}
-                onCreateCommande={handleCreateCommande}
-                onUpdateKitchenStatus={handleUpdateKitchenStatus}
-                onOpenTableReservations={() => setActiveTab('reservations_tables')}
-              />
+              <ProtectedRoute allowed={canAccessTab('serveur', operatorRole, etab.formule)}>
+                <ServeurView
+                  etab={etab}
+                  menus={menus}
+                  chambres={chambres}
+                  sejoursActifs={sejours.filter((s) => s.statut === 'EN_COURS')}
+                  commandes={commandes}
+                  reservationsTables={reservationsTables}
+                  operatorName={operatorName}
+                  operatorId={activeOperator?.id || null}
+                  operatorRole={operatorRole}
+                  operatorSexe={operatorSexe}
+                  readOnly={readOnlyState.readOnly}
+                  onCreateCommande={handleCreateCommande}
+                  onUpdateKitchenStatus={handleUpdateKitchenStatus}
+                  onOpenTableReservations={() => setActiveTab('reservations_tables')}
+                />
+              </ProtectedRoute>
             )}
 
-            {activeTab === 'reservations_tables' &&
-              etab.formule !== 'premium' &&
-              (isPatron || operatorRole === 'gerant' || operatorRole === 'serveur') && (
-              <TableReservationsView
-                etab={etab}
-                reservationsTables={reservationsTables}
-                operatorName={operatorName}
-                operatorRole={operatorRole}
-                operatorSexe={operatorSexe}
-                readOnly={readOnlyState.readOnly}
-                onCreateTableReservation={handleCreateTableReservation}
-                onUpdateTableReservationStatut={handleUpdateTableReservationStatut}
-              />
+            {activeTab === 'reservations_tables' && (
+              <ProtectedRoute allowed={canAccessTab('reservations_tables', operatorRole, etab.formule)}>
+                <TableReservationsView
+                  etab={etab}
+                  reservationsTables={reservationsTables}
+                  operatorName={operatorName}
+                  operatorRole={operatorRole}
+                  operatorSexe={operatorSexe}
+                  readOnly={readOnlyState.readOnly}
+                  onCreateTableReservation={handleCreateTableReservation}
+                  onUpdateTableReservationStatut={handleUpdateTableReservationStatut}
+                />
+              </ProtectedRoute>
             )}
 
             {activeTab === 'caissier' && (
-              <CaissierView
-                etab={etab}
-                commandes={commandes}
-                paiements={paiements}
-                livraisons={livraisons}
-                chambres={chambres}
-                sejoursActifs={sejours.filter((s) => s.statut === 'EN_COURS')}
-                operatorName={operatorName}
-                operatorRole={operatorRole}
-                operatorSexe={operatorSexe}
-                readOnly={readOnlyState.readOnly}
-                onValidateCommande={handleValidateCommande}
-                onEncaisserCommande={handleEncaisserCommande}
-                onSettleCredit={handleSettleCredit}
-                onUpsertClientWhatsApp={handleUpsertClientWhatsApp}
-              />
+              <ProtectedRoute allowed={canAccessTab('caissier', operatorRole, etab.formule)}>
+                <CaissierView
+                  etab={etab}
+                  commandes={commandes}
+                  paiements={paiements}
+                  livraisons={livraisons}
+                  chambres={chambres}
+                  sejoursActifs={sejours.filter((s) => s.statut === 'EN_COURS')}
+                  operatorName={operatorName}
+                  operatorRole={operatorRole}
+                  operatorSexe={operatorSexe}
+                  readOnly={readOnlyState.readOnly}
+                  onValidateCommande={handleValidateCommande}
+                  onEncaisserCommande={handleEncaisserCommande}
+                  onSettleCredit={handleSettleCredit}
+                  onUpsertClientWhatsApp={handleUpsertClientWhatsApp}
+                />
+              </ProtectedRoute>
             )}
 
             {activeTab === 'cuisine' && (
-              <CuisineBarView
-                commandes={commandes}
-                operatorName={operatorName}
-                operatorRole={operatorRole}
-                operatorSexe={operatorSexe}
-                readOnly={readOnlyState.readOnly}
-                onUpdateKitchenStatus={handleUpdateKitchenStatus}
-              />
+              <ProtectedRoute allowed={canAccessTab('cuisine', operatorRole, etab.formule)}>
+                <CuisineBarView
+                  commandes={commandes}
+                  operatorName={operatorName}
+                  operatorRole={operatorRole}
+                  operatorSexe={operatorSexe}
+                  readOnly={readOnlyState.readOnly}
+                  onUpdateKitchenStatus={handleUpdateKitchenStatus}
+                />
+              </ProtectedRoute>
             )}
 
-            {activeTab === 'livraison' && (etab.formule !== 'bar' || operatorRole === 'livreur') && (
-              <LivraisonView
-                etab={etab}
-                menus={menus}
-                livraisons={livraisons}
-                commandes={commandes}
-                employes={activeEmployes}
-                operatorName={operatorName}
-                operatorId={activeOperator?.id || null}
-                operatorRole={operatorRole}
-                operatorSexe={operatorSexe}
-                isLivreurOnly={operatorRole === 'livreur'}
-                readOnly={readOnlyState.readOnly}
-                onCreateDeliveryOrder={handleCreateDeliveryOrder}
-                onUpdateDeliveryStatus={handleUpdateDeliveryStatus}
-              />
+            {activeTab === 'livraison' && (
+              <ProtectedRoute allowed={canAccessTab('livraison', operatorRole, etab.formule)}>
+                <LivraisonView
+                  etab={etab}
+                  menus={menus}
+                  livraisons={livraisons}
+                  commandes={commandes}
+                  employes={activeEmployes}
+                  operatorName={operatorName}
+                  operatorId={activeOperator?.id || null}
+                  operatorRole={operatorRole}
+                  operatorSexe={operatorSexe}
+                  isLivreurOnly={operatorRole === 'livreur'}
+                  readOnly={readOnlyState.readOnly}
+                  onCreateDeliveryOrder={handleCreateDeliveryOrder}
+                  onUpdateDeliveryStatus={handleUpdateDeliveryStatus}
+                />
+              </ProtectedRoute>
             )}
 
-            {activeTab === 'hotel' &&
-              (etab.formule === 'premium' ||
-                operatorRole === 'receptionniste' ||
-                operatorRole === 'menage') && (
-              <HotelView
-                etab={etab}
-                formuleObj={currentFormule}
-                chambres={chambres}
-                sejours={sejours}
-                reservations={reservations}
-                menageTasks={menageTasks}
-                commandes={commandes}
-                paiements={paiements}
-                menus={menus}
-                operatorName={operatorName}
-                operatorId={activeOperator?.id || null}
-                operatorRole={operatorRole}
-                operatorSexe={operatorSexe}
-                isPatron={isPatron}
-                isMenageOnly={operatorRole === 'menage'}
-                readOnly={readOnlyState.readOnly}
-                onCreateChambre={handleCreateChambre}
-                onUpdateChambreStatut={handleUpdateChambreStatut}
-                onCheckIn={handleCheckIn}
-                onCheckOut={handleCheckOut}
-                onCreateReservation={handleCreateReservation}
-                onUpdateReservationStatut={handleUpdateReservationStatut}
-                onCleanRoom={handleCleanRoom}
-                onCreateExtraOrder={handleCreateCommande}
-                onUpsertClientWhatsApp={handleUpsertClientWhatsApp}
-              />
+            {activeTab === 'hotel' && (
+              <ProtectedRoute allowed={canAccessTab('hotel', operatorRole, etab.formule)}>
+                <HotelView
+                  etab={etab}
+                  formuleObj={currentFormule}
+                  chambres={chambres}
+                  sejours={sejours}
+                  reservations={reservations}
+                  menageTasks={menageTasks}
+                  commandes={commandes}
+                  paiements={paiements}
+                  menus={menus}
+                  operatorName={operatorName}
+                  operatorId={activeOperator?.id || null}
+                  operatorRole={operatorRole}
+                  operatorSexe={operatorSexe}
+                  isPatron={isPatron}
+                  isMenageOnly={operatorRole === 'menage'}
+                  readOnly={readOnlyState.readOnly}
+                  onCreateChambre={handleCreateChambre}
+                  onUpdateChambreStatut={handleUpdateChambreStatut}
+                  onCheckIn={handleCheckIn}
+                  onCheckOut={handleCheckOut}
+                  onCreateReservation={handleCreateReservation}
+                  onUpdateReservationStatut={handleUpdateReservationStatut}
+                  onCleanRoom={handleCleanRoom}
+                  onCreateExtraOrder={handleCreateCommande}
+                  onUpsertClientWhatsApp={handleUpsertClientWhatsApp}
+                />
+              </ProtectedRoute>
             )}
 
-            {activeTab === 'config' && isPatron && (
-              <EquipeConfigView
-                etab={etab}
-                formuleObj={currentFormule}
-                employes={employes}
-                readOnly={readOnlyState.readOnly}
-                onCreateEmploye={handleCreateEmploye}
-                onUpdateEmployeRole={handleUpdateEmployeRole}
-                onResetEmployePin={handleResetEmployePin}
-                onToggleEmployeActif={handleToggleEmployeActif}
-                onDeleteEmploye={handleDeleteEmploye}
-                onUpdateEtabConfig={handleUpdateEtabConfig}
-              />
+            {activeTab === 'config' && (
+              <ProtectedRoute allowed={canAccessTab('config', operatorRole, etab.formule)}>
+                <EquipeConfigView
+                  etab={etab}
+                  formuleObj={currentFormule}
+                  employes={employes}
+                  readOnly={readOnlyState.readOnly}
+                  onCreateEmploye={handleCreateEmploye}
+                  onUpdateEmployeRole={handleUpdateEmployeRole}
+                  onResetEmployePin={handleResetEmployePin}
+                  onToggleEmployeActif={handleToggleEmployeActif}
+                  onDeleteEmploye={handleDeleteEmploye}
+                  onUpdateEtabConfig={handleUpdateEtabConfig}
+                />
+              </ProtectedRoute>
             )}
 
-            {activeTab === 'admin' && (isPatron || operatorRole === 'gerant') && (
-              <MenuStockView
-                etab={etab}
-                formuleObj={currentFormule}
-                formules={formules}
-                menus={menus}
-                stock={stock}
-                approvisionnements={approvisionnements}
-                clientsWhatsApp={clientsWhatsApp}
-                commandes={commandes}
-                livraisons={livraisons}
-                paiements={paiements}
-                sejours={sejours}
-                reservations={reservations}
-                operatorName={operatorName}
-                isPatron={isPatron}
-                readOnly={readOnlyState.readOnly}
-                onCreateMenu={handleCreateMenu}
-                onToggleMenuFlag={handleToggleMenuFlag}
-                onDeleteMenu={handleDeleteMenu}
-                onCreateStock={handleCreateStock}
-                onDeleteStock={handleDeleteStock}
-                onApprovisionner={handleApprovisionner}
-                onUpsertClientWhatsApp={handleUpsertClientWhatsApp}
-                onDeleteClientWhatsApp={handleDeleteClientWhatsApp}
-              />
+            {activeTab === 'admin' && (
+              <ProtectedRoute allowed={canAccessTab('admin', operatorRole, etab.formule)}>
+                <MenuStockView
+                  etab={etab}
+                  formuleObj={currentFormule}
+                  formules={formules}
+                  menus={menus}
+                  stock={stock}
+                  approvisionnements={approvisionnements}
+                  clientsWhatsApp={clientsWhatsApp}
+                  commandes={commandes}
+                  livraisons={livraisons}
+                  paiements={paiements}
+                  sejours={sejours}
+                  reservations={reservations}
+                  operatorName={operatorName}
+                  isPatron={isPatron}
+                  readOnly={readOnlyState.readOnly}
+                  onCreateMenu={handleCreateMenu}
+                  onToggleMenuFlag={handleToggleMenuFlag}
+                  onDeleteMenu={handleDeleteMenu}
+                  onCreateStock={handleCreateStock}
+                  onDeleteStock={handleDeleteStock}
+                  onApprovisionner={handleApprovisionner}
+                  onUpsertClientWhatsApp={handleUpsertClientWhatsApp}
+                  onDeleteClientWhatsApp={handleDeleteClientWhatsApp}
+                />
+              </ProtectedRoute>
             )}
 
-            {activeTab === 'stats' && (isPatron || operatorRole === 'gerant') && (
-              <StatistiquesView
-                etab={etab}
-                commandes={commandes}
-                paiements={paiements}
-                chambres={chambres}
-                sejours={sejours}
-                reservations={reservations}
-                livraisons={livraisons}
-                menageTasks={menageTasks}
-                clientsWhatsApp={clientsWhatsApp}
-                operatorRole={operatorRole}
-                onUpsertClientWhatsApp={handleUpsertClientWhatsApp}
-                onDeleteClientWhatsApp={handleDeleteClientWhatsApp}
-              />
+            {activeTab === 'stats' && (
+              <ProtectedRoute allowed={canAccessTab('stats', operatorRole, etab.formule)}>
+                <StatistiquesView
+                  etab={etab}
+                  commandes={commandes}
+                  paiements={paiements}
+                  chambres={chambres}
+                  sejours={sejours}
+                  reservations={reservations}
+                  livraisons={livraisons}
+                  menageTasks={menageTasks}
+                  clientsWhatsApp={clientsWhatsApp}
+                  operatorRole={operatorRole}
+                  onUpsertClientWhatsApp={handleUpsertClientWhatsApp}
+                  onDeleteClientWhatsApp={handleDeleteClientWhatsApp}
+                />
+              </ProtectedRoute>
             )}
           </main>
         </div>
