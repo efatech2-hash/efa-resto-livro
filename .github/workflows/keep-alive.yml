@@ -1,0 +1,40 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Ping Supabase health endpoint
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::warning::Secrets SUPABASE_URL ou SUPABASE_ANON_KEY manquants dans GitHub Settings > Secrets and variables > Actions."
+            exit 0
+          fi
+
+          BASE_URL="${SUPABASE_URL%/}"
+          ENDPOINT="${BASE_URL}/rest/v1/menus?select=id&limit=1"
+
+          RESPONSE_FILE=$(mktemp)
+          HTTP_CODE=$(curl -sS -m 15 -o "$RESPONSE_FILE" -w "%{http_code}" \
+            -X GET "$ENDPOINT" \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_ANON_KEY}" || echo "000")
+
+          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+            echo "Supabase keep-alive OK (HTTP $HTTP_CODE)."
+          else
+            echo "::warning::Supabase keep-alive error (HTTP $HTTP_CODE)."
+            cat "$RESPONSE_FILE" || true
+          fi
+
+          rm -f "$RESPONSE_FILE"
+          exit 0
