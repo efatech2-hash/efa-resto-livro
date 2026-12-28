@@ -98,10 +98,31 @@ CREATE TABLE IF NOT EXISTS public.stock (
   nom text NOT NULL,
   categorie text NOT NULL DEFAULT 'cuisine' CHECK (categorie IN ('boisson', 'cuisine', 'hotel', 'autre')),
   unite text NOT NULL DEFAULT 'unité',
-  quantite numeric(12,2) NOT NULL DEFAULT 0,
-  seuil_alerte numeric(12,2) NOT NULL DEFAULT 5,
+  quantite numeric(12,3) NOT NULL DEFAULT 0,
+  seuil_alerte numeric(12,3) NOT NULL DEFAULT 5,
   prix_achat_unitaire integer NOT NULL DEFAULT 0,
+  photo_url text,
   updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- ----------------------------------------------------------------------------
+-- 5b. TABLE STOCK_MOUVEMENTS (Journal quotidien des mouvements de stock)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.stock_mouvements (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  etablissement_id uuid NOT NULL REFERENCES public.etablissements(id) ON DELETE CASCADE,
+  stock_id uuid REFERENCES public.stock(id) ON DELETE SET NULL,
+  stock_nom text NOT NULL,
+  unite text NOT NULL DEFAULT 'unité',
+  type_mouvement text NOT NULL CHECK (type_mouvement IN ('initial', 'ajout', 'vente', 'modification')),
+  quantite_delta numeric(12,3) NOT NULL DEFAULT 0,
+  ancienne_quantite numeric(12,3) NOT NULL DEFAULT 0,
+  nouvelle_quantite numeric(12,3) NOT NULL DEFAULT 0,
+  plat_nom text,
+  reference text,
+  note text,
+  cree_par text,
+  created_at timestamptz NOT NULL DEFAULT now()
 );
 
 -- ----------------------------------------------------------------------------
@@ -111,7 +132,7 @@ CREATE TABLE IF NOT EXISTS public.approvisionnements (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   etablissement_id uuid NOT NULL REFERENCES public.etablissements(id) ON DELETE CASCADE,
   stock_id uuid NOT NULL REFERENCES public.stock(id) ON DELETE CASCADE,
-  quantite numeric(12,2) NOT NULL CHECK (quantite > 0),
+  quantite numeric(12,3) NOT NULL CHECK (quantite > 0),
   prix_achat_unitaire integer NOT NULL DEFAULT 0,
   montant_total integer NOT NULL DEFAULT 0,
   fournisseur text,
@@ -1008,7 +1029,8 @@ BEGIN
     'employes', COALESCE((SELECT jsonb_agg(jsonb_build_object('id', e.id, 'etablissement_id', e.etablissement_id, 'profil_id', e.profil_id, 'nom', e.nom, 'telephone', e.telephone, 'email', e.email, 'role', e.role, 'sexe', COALESCE(e.sexe, 'homme'), 'pin_code', '****', 'actif', e.actif, 'created_at', e.created_at) ORDER BY e.created_at) FROM public.employes e WHERE e.etablissement_id = p_etab_id AND e.actif = true), '[]'::jsonb),
     'menus', COALESCE((SELECT jsonb_agg(to_jsonb(m) ORDER BY m.created_at) FROM public.menus m WHERE m.etablissement_id = p_etab_id), '[]'::jsonb),
     'stock', COALESCE((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.nom) FROM public.stock s WHERE s.etablissement_id = p_etab_id), '[]'::jsonb),
-    'approvisionnements', '[]'::jsonb,
+    'approvisionnements', CASE WHEN v_emp.role IN ('patron', 'gerant') THEN COALESCE((SELECT jsonb_agg(to_jsonb(a) ORDER BY a.created_at DESC) FROM (SELECT * FROM public.approvisionnements WHERE etablissement_id = p_etab_id ORDER BY created_at DESC LIMIT 100) a), '[]'::jsonb) ELSE '[]'::jsonb END,
+    'stock_mouvements', CASE WHEN v_emp.role IN ('patron', 'gerant') THEN COALESCE((SELECT jsonb_agg(to_jsonb(sm) ORDER BY sm.created_at DESC) FROM (SELECT * FROM public.stock_mouvements WHERE etablissement_id = p_etab_id ORDER BY created_at DESC LIMIT 200) sm), '[]'::jsonb) ELSE '[]'::jsonb END,
     'commandes', COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.created_at DESC) FROM (SELECT * FROM public.commandes WHERE etablissement_id = p_etab_id ORDER BY created_at DESC LIMIT 500) c), '[]'::jsonb),
     'paiements', COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.created_at DESC) FROM (SELECT * FROM public.paiements WHERE etablissement_id = p_etab_id ORDER BY created_at DESC LIMIT 500) p), '[]'::jsonb),
     'livraisons', CASE WHEN v_formule = 'bar' THEN '[]'::jsonb ELSE COALESCE((SELECT jsonb_agg(to_jsonb(l) ORDER BY l.created_at DESC) FROM (SELECT * FROM public.livraisons WHERE etablissement_id = p_etab_id ORDER BY created_at DESC LIMIT 200) l), '[]'::jsonb) END,
@@ -1534,6 +1556,20 @@ BEGIN
     );
     RETURN jsonb_build_object('ok', true);
 
+  ELSIF p_action = 'update_menu' THEN
+    IF v_emp.role NOT IN ('patron', 'gerant') THEN
+      RAISE EXCEPTION 'Accès refusé : réservé au Patron ou Gérant';
+    END IF;
+    UPDATE public.menus
+    SET nom = COALESCE(NULLIF(p_payload->>'nom', ''), nom),
+        categorie = COALESCE(NULLIF(p_payload->>'categorie', ''), categorie),
+        prix = GREATEST(0, COALESCE((p_payload->>'prix')::integer, prix)),
+        cout_revient = GREATEST(0, COALESCE((p_payload->>'cout_revient')::integer, cout_revient)),
+        photo_url = CASE WHEN p_payload ? 'photo_url' THEN NULLIF(p_payload->>'photo_url', '') ELSE photo_url END,
+        recette = CASE WHEN p_payload ? 'recette' AND jsonb_typeof(p_payload->'recette') = 'array' THEN p_payload->'recette' ELSE recette END
+    WHERE id = (p_payload->>'id')::uuid AND etablissement_id = p_etab_id;
+    RETURN jsonb_build_object('ok', true);
+
   ELSIF p_action = 'toggle_menu_flag' THEN
     IF v_emp.role NOT IN ('patron', 'gerant') THEN
       RAISE EXCEPTION 'Accès refusé : réservé au Patron ou Gérant';
@@ -1563,17 +1599,114 @@ BEGIN
     IF v_emp.role NOT IN ('patron', 'gerant') THEN
       RAISE EXCEPTION 'Accès refusé : réservé au Patron ou Gérant';
     END IF;
-    INSERT INTO public.stock (
-      etablissement_id, nom, categorie, unite, quantite, seuil_alerte, prix_achat_unitaire
-    ) VALUES (
-      p_etab_id,
-      p_payload->>'nom',
-      COALESCE(NULLIF(p_payload->>'categorie', ''), 'cuisine'),
-      COALESCE(NULLIF(p_payload->>'unite', ''), 'unité'),
-      GREATEST(0, COALESCE((p_payload->>'quantite')::numeric, 0)),
-      GREATEST(0, COALESCE((p_payload->>'seuil_alerte')::numeric, 5)),
-      GREATEST(0, COALESCE((p_payload->>'prix_achat_unitaire')::integer, 0))
-    );
+    DECLARE
+      v_new_stock record;
+      v_init_qty numeric(12,3) := GREATEST(0, round(COALESCE((p_payload->>'quantite')::numeric, 0), 3));
+    BEGIN
+      INSERT INTO public.stock (
+        etablissement_id, nom, categorie, unite, quantite, seuil_alerte, prix_achat_unitaire, photo_url
+      ) VALUES (
+        p_etab_id,
+        p_payload->>'nom',
+        COALESCE(NULLIF(p_payload->>'categorie', ''), 'cuisine'),
+        COALESCE(NULLIF(p_payload->>'unite', ''), 'unité'),
+        v_init_qty,
+        GREATEST(0, round(COALESCE((p_payload->>'seuil_alerte')::numeric, 5), 3)),
+        GREATEST(0, COALESCE((p_payload->>'prix_achat_unitaire')::integer, 0)),
+        NULLIF(p_payload->>'photo_url', '')
+      )
+      RETURNING * INTO v_new_stock;
+
+      IF v_init_qty > 0 THEN
+        INSERT INTO public.stock_mouvements (
+          etablissement_id, stock_id, stock_nom, unite, type_mouvement,
+          quantite_delta, ancienne_quantite, nouvelle_quantite,
+          note, cree_par
+        ) VALUES (
+          p_etab_id,
+          v_new_stock.id,
+          v_new_stock.nom,
+          v_new_stock.unite,
+          'initial',
+          v_init_qty,
+          0,
+          v_init_qty,
+          'Stock initial',
+          v_emp.nom
+        );
+      END IF;
+    END;
+    RETURN jsonb_build_object('ok', true);
+
+  ELSIF p_action = 'update_stock' THEN
+    IF v_emp.role NOT IN ('patron', 'gerant') THEN
+      RAISE EXCEPTION 'Accès refusé : réservé au Patron ou Gérant';
+    END IF;
+    DECLARE
+      v_st_id uuid := (p_payload->>'id')::uuid;
+      v_cur_stock record;
+      v_ajout numeric(12,3) := GREATEST(0, round(COALESCE((p_payload->>'ajout_quantite')::numeric, 0), 3));
+      v_target_qty numeric(12,3);
+      v_old_q numeric(12,3);
+      v_new_q numeric(12,3);
+      v_delta numeric(12,3);
+      v_mv_type text;
+      v_mv_note text;
+    BEGIN
+      SELECT * INTO v_cur_stock
+      FROM public.stock
+      WHERE id = v_st_id AND etablissement_id = p_etab_id
+      FOR UPDATE;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Article de stock introuvable';
+      END IF;
+
+      v_old_q := GREATEST(0, COALESCE(v_cur_stock.quantite, 0));
+
+      IF v_ajout > 0 THEN
+        v_new_q := GREATEST(0, round((v_old_q + v_ajout)::numeric, 3));
+        v_mv_type := 'ajout';
+        v_mv_note := COALESCE(NULLIF(p_payload->>'note', ''), 'Ajout rapide de stock');
+      ELSE
+        v_target_qty := GREATEST(0, round(COALESCE((p_payload->>'quantite')::numeric, v_old_q), 3));
+        v_new_q := v_target_qty;
+        v_mv_type := 'modification';
+        v_mv_note := COALESCE(NULLIF(p_payload->>'note', ''), 'Modification manuelle');
+      END IF;
+
+      v_delta := round((v_new_q - v_old_q)::numeric, 3);
+
+      UPDATE public.stock
+      SET nom = COALESCE(NULLIF(p_payload->>'nom', ''), nom),
+          categorie = COALESCE(NULLIF(p_payload->>'categorie', ''), categorie),
+          unite = COALESCE(NULLIF(p_payload->>'unite', ''), unite),
+          quantite = v_new_q,
+          seuil_alerte = GREATEST(0, round(COALESCE((p_payload->>'seuil_alerte')::numeric, seuil_alerte), 3)),
+          prix_achat_unitaire = GREATEST(0, COALESCE((p_payload->>'prix_achat_unitaire')::integer, prix_achat_unitaire)),
+          photo_url = CASE WHEN p_payload ? 'photo_url' THEN NULLIF(p_payload->>'photo_url', '') ELSE photo_url END,
+          updated_at = now()
+      WHERE id = v_st_id AND etablissement_id = p_etab_id;
+
+      IF v_delta <> 0 THEN
+        INSERT INTO public.stock_mouvements (
+          etablissement_id, stock_id, stock_nom, unite, type_mouvement,
+          quantite_delta, ancienne_quantite, nouvelle_quantite,
+          note, cree_par
+        ) VALUES (
+          p_etab_id,
+          v_st_id,
+          COALESCE(NULLIF(p_payload->>'nom', ''), v_cur_stock.nom),
+          COALESCE(NULLIF(p_payload->>'unite', ''), v_cur_stock.unite),
+          v_mv_type,
+          v_delta,
+          v_old_q,
+          v_new_q,
+          v_mv_note,
+          COALESCE(NULLIF(p_payload->>'cree_par', ''), v_emp.nom)
+        );
+      END IF;
+    END;
     RETURN jsonb_build_object('ok', true);
 
   ELSIF p_action = 'delete_stock' THEN
@@ -1794,7 +1927,7 @@ CREATE TRIGGER trg_check_livraison_formule
   BEFORE INSERT ON public.livraisons
   FOR EACH ROW EXECUTE FUNCTION public.check_livraison_formule();
 
--- F. Diminution automatique du stock à la validation caisse
+-- F. Diminution automatique du stock SEULEMENT après paiement validé (ENCAISSEE)
 CREATE OR REPLACE FUNCTION public.deduct_stock_on_order_validation()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1804,24 +1937,108 @@ AS $$
 DECLARE
   v_item jsonb;
   v_rec jsonb;
-  v_item_qty numeric;
-  v_rec_qty numeric;
+  v_recipe jsonb;
+  v_item_qty numeric(12,3);
+  v_per_unit numeric(12,3);
+  v_rec_qty numeric(12,3);
+  v_stock_id_raw text;
   v_stock_id uuid;
+  v_menu_id_raw text;
+  v_stock_row record;
+  v_old_qty numeric(12,3);
+  v_new_qty numeric(12,3);
 BEGIN
-  IF NEW.statut_caisse IN ('VALIDEE', 'ENCAISSEE', 'CREDIT', 'SUR_CHAMBRE') AND COALESCE(NEW.stock_deduit, false) = false THEN
+  IF NEW.statut_caisse = 'ENCAISSEE' AND COALESCE(NEW.stock_deduit, false) = false THEN
     FOR v_item IN SELECT * FROM jsonb_array_elements(COALESCE(NEW.items, '[]'::jsonb))
     LOOP
-      v_item_qty := COALESCE((v_item->>'quantite')::numeric, 1);
-      FOR v_rec IN SELECT * FROM jsonb_array_elements(COALESCE(v_item->'recette', '[]'::jsonb))
-      LOOP
-        IF v_rec->>'stock_id' IS NOT NULL AND v_rec->>'stock_id' <> '' THEN
-          v_stock_id := (v_rec->>'stock_id')::uuid;
-          v_rec_qty := COALESCE((v_rec->>'quantite')::numeric, 0) * v_item_qty;
-          UPDATE public.stock
-          SET quantite = GREATEST(0, quantite - v_rec_qty),
-              updated_at = now()
-          WHERE id = v_stock_id AND etablissement_id = NEW.etablissement_id;
+      BEGIN
+        v_item_qty := GREATEST(0, COALESCE((v_item->>'quantite')::numeric, 0));
+      EXCEPTION WHEN others THEN
+        v_item_qty := 0;
+      END;
+
+      IF v_item_qty <= 0 THEN
+        CONTINUE;
+      END IF;
+
+      v_recipe := CASE
+        WHEN jsonb_typeof(v_item->'recette') = 'array' AND jsonb_array_length(v_item->'recette') > 0
+          THEN v_item->'recette'
+        ELSE '[]'::jsonb
+      END;
+
+      IF jsonb_array_length(v_recipe) = 0 THEN
+        v_menu_id_raw := COALESCE(v_item->>'menu_id', '');
+        IF v_menu_id_raw ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+          SELECT COALESCE(m.recette, '[]'::jsonb)
+          INTO v_recipe
+          FROM public.menus m
+          WHERE m.id = v_menu_id_raw::uuid
+            AND m.etablissement_id = NEW.etablissement_id
+          LIMIT 1;
+          IF v_recipe IS NULL OR jsonb_typeof(v_recipe) <> 'array' THEN
+            v_recipe := '[]'::jsonb;
+          END IF;
         END IF;
+      END IF;
+
+      FOR v_rec IN SELECT * FROM jsonb_array_elements(v_recipe)
+      LOOP
+        v_stock_id_raw := COALESCE(v_rec->>'stock_id', '');
+        IF v_stock_id_raw !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+          CONTINUE;
+        END IF;
+
+        BEGIN
+          v_per_unit := GREATEST(0, COALESCE((v_rec->>'quantite')::numeric, 0));
+        EXCEPTION WHEN others THEN
+          v_per_unit := 0;
+        END;
+
+        v_rec_qty := round((v_per_unit * v_item_qty)::numeric, 3);
+        IF v_rec_qty <= 0 THEN
+          CONTINUE;
+        END IF;
+
+        v_stock_id := v_stock_id_raw::uuid;
+        SELECT s.id, s.nom, s.unite, s.quantite
+        INTO v_stock_row
+        FROM public.stock s
+        WHERE s.id = v_stock_id
+          AND s.etablissement_id = NEW.etablissement_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+          CONTINUE;
+        END IF;
+
+        v_old_qty := GREATEST(0, COALESCE(v_stock_row.quantite, 0));
+        v_new_qty := GREATEST(0, round((v_old_qty - v_rec_qty)::numeric, 3));
+
+        UPDATE public.stock
+        SET quantite = v_new_qty,
+            updated_at = now()
+        WHERE id = v_stock_id
+          AND etablissement_id = NEW.etablissement_id;
+
+        INSERT INTO public.stock_mouvements (
+          etablissement_id, stock_id, stock_nom, unite, type_mouvement,
+          quantite_delta, ancienne_quantite, nouvelle_quantite,
+          plat_nom, reference, note, cree_par
+        ) VALUES (
+          NEW.etablissement_id,
+          v_stock_id,
+          v_stock_row.nom,
+          v_stock_row.unite,
+          'vente',
+          -v_rec_qty,
+          v_old_qty,
+          v_new_qty,
+          NULLIF(COALESCE(v_item->>'nom', ''), ''),
+          NEW.numero_bon,
+          CASE WHEN v_old_qty < v_rec_qty THEN 'Vente payée (stock insuffisant)' ELSE 'Vente payée' END,
+          COALESCE(NULLIF(NEW.caissier_nom, ''), NULLIF(NEW.serveur_nom, ''), 'Caisse')
+        );
       END LOOP;
     END LOOP;
     NEW.stock_deduit := true;
@@ -1835,19 +2052,56 @@ CREATE TRIGGER trg_deduct_stock_on_order
   BEFORE INSERT OR UPDATE ON public.commandes
   FOR EACH ROW EXECUTE FUNCTION public.deduct_stock_on_order_validation();
 
--- G. Mise à jour automatique du stock lors d'un approvisionnement
+-- G. Mise à jour automatique du stock lors d'un approvisionnement + journalisation
 CREATE OR REPLACE FUNCTION public.add_stock_on_approvisionnement()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
+DECLARE
+  v_stock_row record;
+  v_old_qty numeric(12,3);
+  v_new_qty numeric(12,3);
 BEGIN
+  SELECT s.id, s.nom, s.unite, s.quantite
+  INTO v_stock_row
+  FROM public.stock s
+  WHERE s.id = NEW.stock_id
+    AND s.etablissement_id = NEW.etablissement_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN NEW;
+  END IF;
+
+  v_old_qty := GREATEST(0, COALESCE(v_stock_row.quantite, 0));
+  v_new_qty := GREATEST(0, round((v_old_qty + NEW.quantite)::numeric, 3));
+
   UPDATE public.stock
-  SET quantite = quantite + NEW.quantite,
+  SET quantite = v_new_qty,
       prix_achat_unitaire = CASE WHEN NEW.prix_achat_unitaire > 0 THEN NEW.prix_achat_unitaire ELSE prix_achat_unitaire END,
       updated_at = now()
   WHERE id = NEW.stock_id AND etablissement_id = NEW.etablissement_id;
+
+  INSERT INTO public.stock_mouvements (
+    etablissement_id, stock_id, stock_nom, unite, type_mouvement,
+    quantite_delta, ancienne_quantite, nouvelle_quantite,
+    plat_nom, reference, note, cree_par
+  ) VALUES (
+    NEW.etablissement_id,
+    NEW.stock_id,
+    v_stock_row.nom,
+    v_stock_row.unite,
+    'ajout',
+    round(NEW.quantite::numeric, 3),
+    v_old_qty,
+    v_new_qty,
+    NULL,
+    NULLIF(NEW.fournisseur, ''),
+    COALESCE(NULLIF(NEW.note, ''), CASE WHEN NULLIF(NEW.fournisseur, '') IS NOT NULL THEN 'Approvisionnement (' || NEW.fournisseur || ')' ELSE 'Approvisionnement' END),
+    NULLIF(NEW.cree_par, '')
+  );
   RETURN NEW;
 END;
 $$;
@@ -2109,7 +2363,14 @@ CREATE POLICY "login_rate_limits_deny_all" ON public.login_rate_limits
 
 DROP POLICY IF EXISTS "security_audit_logs_select_sa" ON public.security_audit_logs;
 CREATE POLICY "security_audit_logs_select_sa" ON public.security_audit_logs
-  FOR SELECT USING (public.is_super_admin());
+  FOR SELECT USING (
+    public.is_super_admin()
+    OR (
+      etablissement_id IS NOT NULL
+      AND etablissement_id = public.get_my_etablissement_id()
+      AND public.get_my_role() = 'patron'
+    )
+  );
 
 DROP POLICY IF EXISTS "security_audit_logs_no_direct_write" ON public.security_audit_logs;
 CREATE POLICY "security_audit_logs_no_direct_write" ON public.security_audit_logs
@@ -2307,6 +2568,21 @@ DROP POLICY IF EXISTS "stock_write" ON public.stock;
 CREATE POLICY "stock_write" ON public.stock FOR ALL
   USING (public.is_super_admin() OR (etablissement_id = public.get_my_etablissement_id() AND public.is_etablissement_actif(etablissement_id)))
   WITH CHECK (public.is_super_admin() OR (etablissement_id = public.get_my_etablissement_id() AND public.is_etablissement_actif(etablissement_id)));
+
+-- STOCK_MOUVEMENTS (Patron & Gérant uniquement)
+ALTER TABLE public.stock_mouvements ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "stock_mouvements_select" ON public.stock_mouvements;
+CREATE POLICY "stock_mouvements_select" ON public.stock_mouvements FOR SELECT
+  USING (public.is_super_admin() OR (etablissement_id = public.get_my_etablissement_id() AND public.get_my_role() IN ('patron', 'gerant')));
+DROP POLICY IF EXISTS "stock_mouvements_insert" ON public.stock_mouvements;
+CREATE POLICY "stock_mouvements_insert" ON public.stock_mouvements FOR INSERT
+  WITH CHECK (public.is_super_admin() OR (etablissement_id = public.get_my_etablissement_id() AND public.get_my_role() IN ('patron', 'gerant') AND public.is_etablissement_actif(etablissement_id)));
+DROP POLICY IF EXISTS "stock_mouvements_update" ON public.stock_mouvements;
+CREATE POLICY "stock_mouvements_update" ON public.stock_mouvements FOR UPDATE
+  USING (public.is_super_admin()) WITH CHECK (public.is_super_admin());
+DROP POLICY IF EXISTS "stock_mouvements_delete" ON public.stock_mouvements;
+CREATE POLICY "stock_mouvements_delete" ON public.stock_mouvements FOR DELETE
+  USING (public.is_super_admin());
 
 -- APPROVISIONNEMENTS
 DROP POLICY IF EXISTS "appro_select" ON public.approvisionnements;
@@ -2540,7 +2816,7 @@ DECLARE
   v_table text;
   v_tables text[] := ARRAY[
     'etablissements', 'formules', 'employes', 'menus', 'commandes',
-    'stock', 'paiements', 'livraisons', 'chambres', 'reservations',
+    'stock', 'stock_mouvements', 'paiements', 'livraisons', 'chambres', 'reservations',
     'sejours', 'menage', 'abonnements', 'clients_whatsapp', 'reservations_tables'
   ];
 BEGIN
@@ -2555,3 +2831,427 @@ BEGIN
     END;
   END LOOP;
 END $$;
+
+-- ----------------------------------------------------------------------------
+-- SÉCURITÉ ÉTAPE 1 : RATE LIMIT + ANTI BRUTE FORCE SUPER ADMIN UNIQUEMENT
+-- (Synchronisé avec supabase/migrations/20261228_super_admin_rate_limit.sql)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.super_admin_login_attempts (
+  bucket_key text PRIMARY KEY,
+  scope text NOT NULL CHECK (scope IN ('account', 'ip')),
+  failed_attempts integer NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+  lockout_level integer NOT NULL DEFAULT 0 CHECK (lockout_level >= 0),
+  last_failed_at timestamptz,
+  blocked_until timestamptz,
+  last_blocked_log_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sa_login_attempts_blocked_until
+  ON public.super_admin_login_attempts(blocked_until);
+
+ALTER TABLE public.super_admin_login_attempts ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "sa_login_attempts_deny_all" ON public.super_admin_login_attempts;
+CREATE POLICY "sa_login_attempts_deny_all" ON public.super_admin_login_attempts
+  FOR ALL USING (false) WITH CHECK (false);
+REVOKE ALL ON TABLE public.super_admin_login_attempts FROM PUBLIC, anon, authenticated;
+
+CREATE INDEX IF NOT EXISTS idx_security_audit_logs_action_created
+  ON public.security_audit_logs(action, created_at DESC);
+DROP POLICY IF EXISTS "security_audit_logs_no_direct_update" ON public.security_audit_logs;
+CREATE POLICY "security_audit_logs_no_direct_update" ON public.security_audit_logs
+  FOR UPDATE USING (false) WITH CHECK (false);
+DROP POLICY IF EXISTS "security_audit_logs_no_direct_delete" ON public.security_audit_logs;
+CREATE POLICY "security_audit_logs_no_direct_delete" ON public.security_audit_logs
+  FOR DELETE USING (false);
+
+CREATE OR REPLACE FUNCTION public.get_request_client_ip()
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_headers_raw text;
+  v_headers jsonb;
+  v_ip text;
+BEGIN
+  v_headers_raw := current_setting('request.headers', true);
+  IF v_headers_raw IS NULL OR trim(v_headers_raw) = '' THEN
+    RETURN 'unknown';
+  END IF;
+  v_headers := v_headers_raw::jsonb;
+  v_ip := COALESCE(
+    NULLIF(trim(v_headers->>'cf-connecting-ip'), ''),
+    NULLIF(trim(split_part(COALESCE(v_headers->>'x-forwarded-for', ''), ',', 1)), ''),
+    NULLIF(trim(v_headers->>'x-real-ip'), '')
+  );
+  IF v_ip IS NULL OR v_ip = '' THEN
+    RETURN 'unknown';
+  END IF;
+  v_ip := LEFT(regexp_replace(v_ip, '[^0-9a-fA-F:\.]', '', 'g'), 64);
+  IF v_ip = '' THEN
+    RETURN 'unknown';
+  END IF;
+  RETURN v_ip;
+EXCEPTION WHEN OTHERS THEN
+  RETURN 'unknown';
+END;
+$$;
+
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+
+CREATE OR REPLACE FUNCTION public.sa_bucket_hash(p_prefix text, p_value text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+  SELECT p_prefix || ':' || encode(
+    extensions.digest(convert_to(lower(trim(COALESCE(p_value, ''))), 'UTF8'), 'sha256'),
+    'hex'
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.sa_sanitize_actor_email(p_email text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT CASE
+    WHEN COALESCE(trim(p_email), '') = '' THEN 'inconnu'
+    WHEN position('@' IN trim(p_email)) = 0 THEN 'identifiant_invalide'
+    ELSE LEFT(regexp_replace(lower(trim(p_email)), '[[:cntrl:]]', '', 'g'), 120)
+  END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_request_client_ip() FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.sa_bucket_hash(text, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.sa_sanitize_actor_email(text) FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.sa_login_check(p_email text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_email text := lower(trim(COALESCE(p_email, '')));
+  v_ip text := public.get_request_client_ip();
+  v_acct_key text := public.sa_bucket_hash('sa:acct', v_email);
+  v_ip_key text := CASE WHEN v_ip <> 'unknown' THEN public.sa_bucket_hash('sa:ip', v_ip) ELSE NULL END;
+  v_max_blocked_until timestamptz := NULL;
+  v_acct_blocked timestamptz := NULL;
+  v_ip_blocked timestamptz := NULL;
+  v_retry_sec integer := 0;
+  v_retry_min integer := 0;
+  v_should_log_blocked boolean := false;
+BEGIN
+  IF v_email <> '' THEN
+    SELECT blocked_until INTO v_acct_blocked
+    FROM public.super_admin_login_attempts
+    WHERE bucket_key = v_acct_key
+    LIMIT 1;
+  END IF;
+  IF v_ip_key IS NOT NULL THEN
+    SELECT blocked_until INTO v_ip_blocked
+    FROM public.super_admin_login_attempts
+    WHERE bucket_key = v_ip_key
+    LIMIT 1;
+  END IF;
+  IF v_acct_blocked IS NOT NULL AND v_acct_blocked > now() THEN
+    v_max_blocked_until := v_acct_blocked;
+  END IF;
+  IF v_ip_blocked IS NOT NULL AND v_ip_blocked > now() THEN
+    IF v_max_blocked_until IS NULL OR v_ip_blocked > v_max_blocked_until THEN
+      v_max_blocked_until := v_ip_blocked;
+    END IF;
+  END IF;
+  IF v_max_blocked_until IS NOT NULL THEN
+    v_retry_sec := GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_max_blocked_until - now())))::integer);
+    v_retry_min := GREATEST(1, CEIL(v_retry_sec / 60.0)::integer);
+    IF v_email <> '' THEN
+      UPDATE public.super_admin_login_attempts
+      SET last_blocked_log_at = now(), updated_at = now()
+      WHERE bucket_key = v_acct_key
+        AND blocked_until > now()
+        AND (last_blocked_log_at IS NULL OR last_blocked_log_at < now() - interval '60 seconds')
+      RETURNING true INTO v_should_log_blocked;
+    END IF;
+    IF NOT COALESCE(v_should_log_blocked, false) AND v_ip_key IS NOT NULL THEN
+      UPDATE public.super_admin_login_attempts
+      SET last_blocked_log_at = now(), updated_at = now()
+      WHERE bucket_key = v_ip_key
+        AND blocked_until > now()
+        AND (last_blocked_log_at IS NULL OR last_blocked_log_at < now() - interval '60 seconds')
+      RETURNING true INTO v_should_log_blocked;
+    END IF;
+    IF COALESCE(v_should_log_blocked, false) THEN
+      INSERT INTO public.security_audit_logs (etablissement_id, actor, action, detail)
+      VALUES (
+        NULL,
+        public.sa_sanitize_actor_email(v_email),
+        'super_admin_login_blocked',
+        jsonb_build_object(
+          'ip', CASE WHEN v_ip = 'unknown' THEN NULL ELSE v_ip END,
+          'retry_after_minutes', v_retry_min
+        )
+      );
+    END IF;
+    RETURN jsonb_build_object('allowed', false, 'locked', true, 'retry_after_seconds', v_retry_sec, 'retry_after_minutes', v_retry_min);
+  END IF;
+  RETURN jsonb_build_object('allowed', true, 'locked', false, 'retry_after_seconds', 0, 'retry_after_minutes', 0);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.sa_bump_attempt_bucket(p_bucket_key text, p_scope text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_row public.super_admin_login_attempts%ROWTYPE;
+  v_attempts integer;
+  v_level integer;
+  v_threshold integer;
+  v_lock_minutes integer := 0;
+  v_blocked_until timestamptz := NULL;
+  v_retry_sec integer := 0;
+BEGIN
+  INSERT INTO public.super_admin_login_attempts (bucket_key, scope, failed_attempts, lockout_level, updated_at)
+  VALUES (p_bucket_key, p_scope, 0, 0, now())
+  ON CONFLICT (bucket_key) DO NOTHING;
+
+  SELECT * INTO v_row FROM public.super_admin_login_attempts WHERE bucket_key = p_bucket_key FOR UPDATE;
+
+  IF v_row.blocked_until IS NOT NULL AND v_row.blocked_until > now() THEN
+    v_retry_sec := GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_row.blocked_until - now())))::integer);
+    RETURN jsonb_build_object('locked', true, 'newly_locked', false, 'lock_minutes', 0, 'retry_after_seconds', v_retry_sec, 'retry_after_minutes', GREATEST(1, CEIL(v_retry_sec / 60.0)::integer), 'attempts', v_row.failed_attempts);
+  END IF;
+
+  IF v_row.last_failed_at IS NULL OR v_row.last_failed_at < now() - interval '24 hours' THEN
+    v_attempts := 1;
+    v_level := 0;
+  ELSE
+    v_attempts := v_row.failed_attempts + 1;
+    v_level := v_row.lockout_level;
+  END IF;
+
+  v_threshold := CASE WHEN v_level = 0 THEN 5 ELSE 3 END;
+
+  IF v_attempts >= v_threshold THEN
+    IF v_level = 0 THEN v_lock_minutes := 5; v_level := 1;
+    ELSIF v_level = 1 THEN v_lock_minutes := 15; v_level := 2;
+    ELSE v_lock_minutes := 30; v_level := 3;
+    END IF;
+    v_blocked_until := now() + make_interval(mins => v_lock_minutes);
+    v_attempts := 0;
+    v_retry_sec := v_lock_minutes * 60;
+    UPDATE public.super_admin_login_attempts
+    SET failed_attempts = v_attempts, lockout_level = v_level, last_failed_at = now(), blocked_until = v_blocked_until, last_blocked_log_at = now(), updated_at = now()
+    WHERE bucket_key = p_bucket_key;
+    RETURN jsonb_build_object('locked', true, 'newly_locked', true, 'lock_minutes', v_lock_minutes, 'retry_after_seconds', v_retry_sec, 'retry_after_minutes', v_lock_minutes, 'attempts', v_threshold);
+  END IF;
+
+  UPDATE public.super_admin_login_attempts
+  SET failed_attempts = v_attempts, lockout_level = v_level, last_failed_at = now(), blocked_until = NULL, updated_at = now()
+  WHERE bucket_key = p_bucket_key;
+  RETURN jsonb_build_object('locked', false, 'newly_locked', false, 'lock_minutes', 0, 'retry_after_seconds', 0, 'retry_after_minutes', 0, 'attempts', v_attempts);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.sa_bump_attempt_bucket(text, text) FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.sa_login_record_failure(p_email text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_email text := lower(trim(COALESCE(p_email, '')));
+  v_ip text := public.get_request_client_ip();
+  v_acct_res jsonb := jsonb_build_object('locked', false, 'newly_locked', false, 'lock_minutes', 0, 'retry_after_seconds', 0, 'retry_after_minutes', 0, 'attempts', 0);
+  v_ip_res jsonb := jsonb_build_object('locked', false, 'newly_locked', false, 'lock_minutes', 0, 'retry_after_seconds', 0, 'retry_after_minutes', 0, 'attempts', 0);
+  v_locked boolean := false;
+  v_newly_locked boolean := false;
+  v_lock_minutes integer := 0;
+  v_retry_sec integer := 0;
+  v_retry_min integer := 0;
+  v_ip_json jsonb := CASE WHEN v_ip = 'unknown' THEN NULL ELSE to_jsonb(v_ip) END;
+BEGIN
+  IF v_email <> '' THEN
+    v_acct_res := public.sa_bump_attempt_bucket(public.sa_bucket_hash('sa:acct', v_email), 'account');
+  END IF;
+  IF v_ip <> 'unknown' THEN
+    v_ip_res := public.sa_bump_attempt_bucket(public.sa_bucket_hash('sa:ip', v_ip), 'ip');
+  END IF;
+  v_locked := COALESCE((v_acct_res->>'locked')::boolean, false) OR COALESCE((v_ip_res->>'locked')::boolean, false);
+  v_newly_locked := COALESCE((v_acct_res->>'newly_locked')::boolean, false) OR COALESCE((v_ip_res->>'newly_locked')::boolean, false);
+  v_lock_minutes := GREATEST(COALESCE((v_acct_res->>'lock_minutes')::integer, 0), COALESCE((v_ip_res->>'lock_minutes')::integer, 0));
+  v_retry_sec := GREATEST(COALESCE((v_acct_res->>'retry_after_seconds')::integer, 0), COALESCE((v_ip_res->>'retry_after_seconds')::integer, 0));
+  v_retry_min := GREATEST(COALESCE((v_acct_res->>'retry_after_minutes')::integer, 0), COALESCE((v_ip_res->>'retry_after_minutes')::integer, 0));
+
+  INSERT INTO public.security_audit_logs (etablissement_id, actor, action, detail)
+  VALUES (NULL, public.sa_sanitize_actor_email(v_email), 'super_admin_login_failed', jsonb_build_object('ip', v_ip_json, 'locked', v_locked));
+
+  IF v_newly_locked THEN
+    INSERT INTO public.security_audit_logs (etablissement_id, actor, action, detail)
+    VALUES (NULL, public.sa_sanitize_actor_email(v_email), 'super_admin_login_locked', jsonb_build_object('ip', v_ip_json, 'duration_minutes', v_lock_minutes));
+  END IF;
+
+  RETURN jsonb_build_object('allowed', NOT v_locked, 'locked', v_locked, 'retry_after_seconds', v_retry_sec, 'retry_after_minutes', v_retry_min);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.sa_login_record_success()
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_email text;
+  v_ip text := public.get_request_client_ip();
+BEGIN
+  IF v_uid IS NULL OR NOT public.is_super_admin() THEN
+    RAISE EXCEPTION 'Accès refusé';
+  END IF;
+  SELECT lower(trim(email)) INTO v_email FROM auth.users WHERE id = v_uid LIMIT 1;
+  IF COALESCE(v_email, '') <> '' THEN
+    DELETE FROM public.super_admin_login_attempts WHERE bucket_key = public.sa_bucket_hash('sa:acct', v_email);
+  END IF;
+  IF v_ip <> 'unknown' THEN
+    DELETE FROM public.super_admin_login_attempts WHERE bucket_key = public.sa_bucket_hash('sa:ip', v_ip);
+  END IF;
+  INSERT INTO public.security_audit_logs (etablissement_id, actor, action, detail)
+  VALUES (NULL, public.sa_sanitize_actor_email(v_email), 'super_admin_login_success', jsonb_build_object('ip', CASE WHEN v_ip = 'unknown' THEN NULL ELSE v_ip END));
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.sa_get_security_logs(p_limit integer DEFAULT 50)
+RETURNS TABLE (id uuid, actor text, action text, detail jsonb, created_at timestamptz)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_limit integer := LEAST(200, GREATEST(1, COALESCE(p_limit, 50)));
+BEGIN
+  IF auth.uid() IS NULL OR NOT public.is_super_admin() THEN
+    RAISE EXCEPTION 'Accès refusé';
+  END IF;
+  RETURN QUERY
+  SELECT l.id, l.actor, l.action, l.detail, l.created_at
+  FROM public.security_audit_logs l
+  WHERE l.action IN (
+    'super_admin_login_failed', 'super_admin_login_locked', 'super_admin_login_blocked', 'super_admin_login_success',
+    'super_admin_mfa_code_sent', 'super_admin_mfa_code_resent', 'super_admin_mfa_code_verified',
+    'super_admin_mfa_code_failed', 'super_admin_mfa_code_expired', 'super_admin_mfa_code_max_attempts',
+    'super_admin_mfa_send_rate_limited', 'super_admin_mfa_session_revoked',
+    'super_admin_recovery_codes_generated', 'super_admin_recovery_codes_regenerated',
+    'super_admin_recovery_code_used', 'super_admin_recovery_code_failed',
+    'super_admin_recovery_code_max_attempts'
+  )
+  ORDER BY l.created_at DESC
+  LIMIT v_limit;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.sa_login_check(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.sa_login_check(text) TO anon, authenticated;
+REVOKE ALL ON FUNCTION public.sa_login_record_failure(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.sa_login_record_failure(text) TO anon, authenticated;
+REVOKE ALL ON FUNCTION public.sa_login_record_success() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.sa_login_record_success() TO authenticated;
+REVOKE ALL ON FUNCTION public.sa_get_security_logs(integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.sa_get_security_logs(integer) TO authenticated;
+
+-- ----------------------------------------------------------------------------
+-- SÉCURITÉ ÉTAPE 2 (CORRIGÉE) : GOOGLE AUTHENTICATOR TOTP + 8 CODES DE SECOURS
+-- (Synchronisé avec supabase/migrations/20261228_super_admin_totp_and_recovery.sql)
+-- L'ancienne approche email Resend est définitivement annulée.
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.super_admin_totp (
+  user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  secret_base32 text NOT NULL,
+  pending_secret_base32 text,
+  enabled_at timestamptz,
+  last_used_step bigint,
+  failed_attempts integer NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+  max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE public.super_admin_totp ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "sa_totp_deny_all" ON public.super_admin_totp;
+CREATE POLICY "sa_totp_deny_all" ON public.super_admin_totp FOR ALL USING (false) WITH CHECK (false);
+REVOKE ALL ON TABLE public.super_admin_totp FROM PUBLIC, anon, authenticated;
+
+CREATE TABLE IF NOT EXISTS public.super_admin_mfa_sessions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  token_hash text NOT NULL UNIQUE,
+  method text NOT NULL DEFAULT 'totp' CHECK (method IN ('totp', 'recovery_code')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS idx_sa_mfa_sessions_user_active ON public.super_admin_mfa_sessions(user_id, expires_at DESC);
+ALTER TABLE public.super_admin_mfa_sessions ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "sa_mfa_sessions_deny_all" ON public.super_admin_mfa_sessions;
+CREATE POLICY "sa_mfa_sessions_deny_all" ON public.super_admin_mfa_sessions FOR ALL USING (false) WITH CHECK (false);
+REVOKE ALL ON TABLE public.super_admin_mfa_sessions FROM PUBLIC, anon, authenticated;
+
+CREATE TABLE IF NOT EXISTS public.super_admin_recovery_codes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  code_hash text NOT NULL,
+  salt text NOT NULL,
+  used_at timestamptz,
+  revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sa_recovery_codes_user_active ON public.super_admin_recovery_codes(user_id, created_at DESC);
+ALTER TABLE public.super_admin_recovery_codes ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "sa_recovery_codes_deny_all" ON public.super_admin_recovery_codes;
+CREATE POLICY "sa_recovery_codes_deny_all" ON public.super_admin_recovery_codes FOR ALL USING (false) WITH CHECK (false);
+REVOKE ALL ON TABLE public.super_admin_recovery_codes FROM PUBLIC, anon, authenticated;
+
+CREATE TABLE IF NOT EXISTS public.super_admin_recovery_attempts (
+  user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  failed_attempts integer NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
+  max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts > 0),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE public.super_admin_recovery_attempts ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "sa_recovery_attempts_deny_all" ON public.super_admin_recovery_attempts;
+CREATE POLICY "sa_recovery_attempts_deny_all" ON public.super_admin_recovery_attempts FOR ALL USING (false) WITH CHECK (false);
+REVOKE ALL ON TABLE public.super_admin_recovery_attempts FROM PUBLIC, anon, authenticated;
+
+-- Déployer les fonctions TOTP + codes de secours via :
+--   supabase/migrations/20261228_super_admin_totp_and_recovery.sql
+
+
+-- ----------------------------------------------------------------------------
+-- SÉCURITÉ ÉTAPE 3 : AUDIT COMPLET + DURCISSEMENT NON CASSANT
+-- (Synchronisé avec supabase/migrations/20261228_security_step3_hardening.sql)
+-- ----------------------------------------------------------------------------
+-- Déployer supabase/migrations/20261228_security_step3_hardening.sql pour appliquer :
+--   - pgcrypto qualifié (extensions.digest / extensions.gen_random_bytes) dans les RPC PIN/sessions
+--   - verrouillage conditionnel de bootstrap_super_admin si un Super Admin existe déjà
+--   - validate_commande_server (blocage menu_id inter-établissement + UPDATE)
+--   - trg_a_protect_commandes_integrity (anti-Mass Assignment statut_caisse / stock_deduit)
+--   - employee_mutate_workspace durcie (create_commande, encaisser_commande montant serveur,
+--     statuts chambres/réservations, rôle upsert_client_whatsapp)
+--   - anti-path traversal dans storage.objects RLS
+--   - triggers automatiques audit_critical_domain_event (abonnements, commandes, paiements, menus, stock)

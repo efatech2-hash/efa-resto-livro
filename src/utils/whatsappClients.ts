@@ -38,6 +38,7 @@ export function normalizeWhatsAppPhone(raw: string): string {
 
 export function openWhatsAppUrl(url: string) {
   if (typeof document === 'undefined') return;
+  if (!url || !url.startsWith('https://wa.me/')) return;
   const link = document.createElement('a');
   link.href = url;
   link.target = '_blank';

@@ -1,5 +1,6 @@
 import React, {useMemo, useState} from 'react';
 import {
+  AlertTriangle,
   BedDouble,
   Bike,
   CheckCircle2,
@@ -24,11 +25,13 @@ import {
   type Commande,
   type Etablissement,
   type Livraison,
+  type MenuItem,
   type ModePaiement,
   type Paiement,
   type RoleType,
   type Sejour,
   type SexeType,
+  type StockItem,
 } from '../types/efa';
 import {useI18n} from '../i18n/I18nContext';
 import {
@@ -42,12 +45,15 @@ import {
   buildWhatsAppDirectUrl,
   openWhatsAppUrl,
 } from '../utils/whatsappClients';
+import {formatQty, getInsufficientStockWarnings} from '../utils/stockUtils';
 import {RoomChargeVerificationModal} from './RoomChargeVerificationModal';
 
 interface CaissierViewProps {
   etab: Etablissement;
   commandes: Commande[];
   paiements: Paiement[];
+  menus?: MenuItem[];
+  stock?: StockItem[];
   livraisons?: Livraison[];
   chambres?: Chambre[];
   sejoursActifs?: Sejour[];
@@ -82,6 +88,8 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
   etab,
   commandes,
   paiements,
+  menus = [],
+  stock = [],
   livraisons = [],
   chambres = [],
   sejoursActifs = [],
@@ -135,6 +143,11 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
   const totalToday = useMemo(
     () => paidToday.reduce((sum, p) => sum + (p.montant || 0), 0),
     [paidToday]
+  );
+
+  const payModalWarnings = useMemo(
+    () => (payModal ? getInsufficientStockWarnings(payModal.items, stock, menus) : []),
+    [payModal, stock, menus]
   );
 
   // Actions Caissier des dernières 24h (encaissements + validations)
@@ -1149,6 +1162,22 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
                 {formatFCFA(payModal.montant_total)}
               </span>
             </div>
+
+            {payModalWarnings.length > 0 && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 space-y-1">
+                <div className="flex items-center gap-1.5 font-bold">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+                  <span>Attention stock insuffisant (encaissement autorisé)</span>
+                </div>
+                <ul className="space-y-0.5 pl-5 list-disc">
+                  {payModalWarnings.map((w) => (
+                    <li key={w.stockId}>
+                      <span className="font-semibold">{w.nom}</span> : dispo {formatQty(w.available)} {w.unite}, besoin {formatQty(w.needed)} {w.unite}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-semibold text-stone-700 mb-2">

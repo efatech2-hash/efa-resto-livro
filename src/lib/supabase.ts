@@ -16,6 +16,8 @@ export const supabase: SupabaseClient = createClient(
   supabaseAnonKey || 'placeholder-key',
   {
     auth: {
+      // Note sécurité (Étape 3) : stockage localStorage imposé par Supabase SPA côté navigateur
+      // (pas de cookies HttpOnly sans backend proxy). La protection XSS stricte est donc critique.
       persistSession: true,
       autoRefreshToken: true,
       detectSessionInUrl: true,

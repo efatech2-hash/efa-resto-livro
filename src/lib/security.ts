@@ -205,6 +205,7 @@ export const RecetteIngredientSchema = z.object({
   stock_id: uuidSchema,
   nom: z.string().trim().min(1).max(120),
   quantite: z.number().finite().positive().max(10_000),
+  unite: z.string().trim().max(40).optional(),
 });
 
 export const MenuSchema = z.object({
@@ -227,6 +228,22 @@ export const StockSchema = z.object({
   quantite: z.number().finite().min(0, 'Quantité négative interdite').max(1_000_000),
   seuil_alerte: z.number().finite().min(0, 'Seuil négatif interdit').max(1_000_000),
   prix_achat_unitaire: z.number().finite().int().min(0, 'Prix négatif interdit').max(50_000_000),
+  photo_url: z.string().nullable().optional(),
+});
+
+export const StockUpdateSchema = z.object({
+  id: uuidSchema,
+  etablissement_id: uuidSchema,
+  nom: z.string().trim().min(1, 'Nom de l’article requis').max(120),
+  categorie: z.enum(['boisson', 'cuisine', 'hotel', 'autre']),
+  unite: z.string().trim().min(1, 'Unité requise').max(40),
+  quantite: z.number().finite().min(0, 'Quantité négative interdite').max(1_000_000),
+  ajout_quantite: z.number().finite().min(0, 'Ajout négatif interdit').max(1_000_000).optional().default(0),
+  seuil_alerte: z.number().finite().min(0, 'Seuil négatif interdit').max(1_000_000),
+  prix_achat_unitaire: z.number().finite().int().min(0, 'Prix négatif interdit').max(50_000_000),
+  photo_url: z.string().nullable().optional(),
+  note: z.string().trim().max(300).nullable().optional(),
+  cree_par: z.string().trim().max(120).nullable().optional(),
 });
 
 export const ApprovisionnementSchema = z.object({
@@ -447,6 +464,21 @@ export function checkRateLimit(
   };
 }
 
+export function peekRateLimit(key: string): {
+  allowed: boolean;
+  retryAfterSec: number;
+} {
+  const now = Date.now();
+  const bucket = readBucket(key);
+  if (bucket.blockedUntil > now) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.max(1, Math.ceil((bucket.blockedUntil - now) / 1000)),
+    };
+  }
+  return {allowed: true, retryAfterSec: 0};
+}
+
 export function resetRateLimit(key: string): void {
   memoryBuckets.delete(key);
   if (typeof sessionStorage !== 'undefined') {
@@ -543,9 +575,9 @@ export function canAccessTab(
         ? formule === 'resto' || formule === 'premium'
         : role === 'livreur';
     case 'hotel':
-      return isPatron || isGerant
-        ? formule === 'premium'
-        : role === 'receptionniste' || role === 'menage';
+      return formule === 'premium' && (
+        isPatron || isGerant || role === 'receptionniste' || role === 'menage'
+      );
     case 'config':
       return isPatron;
     case 'admin':

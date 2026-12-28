@@ -129,7 +129,27 @@ export interface StockItem {
   quantite: number;
   seuil_alerte: number;
   prix_achat_unitaire: number;
+  photo_url?: string | null;
   updated_at: string;
+}
+
+export type StockMouvementType = 'initial' | 'ajout' | 'vente' | 'modification';
+
+export interface StockMouvement {
+  id: string;
+  etablissement_id: string;
+  stock_id: string | null;
+  stock_nom: string;
+  unite: string;
+  type_mouvement: StockMouvementType;
+  quantite_delta: number;
+  ancienne_quantite: number;
+  nouvelle_quantite: number;
+  plat_nom: string | null;
+  reference: string | null;
+  note: string | null;
+  cree_par: string | null;
+  created_at: string;
 }
 
 export interface Approvisionnement {
@@ -149,6 +169,7 @@ export interface RecetteIngredient {
   stock_id: string;
   nom: string;
   quantite: number;
+  unite?: string;
 }
 
 export interface MenuItem {

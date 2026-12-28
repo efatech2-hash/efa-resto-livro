@@ -5,21 +5,28 @@ import {
   Bell,
   Bike,
   CalendarClock,
+  Check,
   ChefHat,
+  Copy,
   CreditCard,
+  Download,
   KeyRound,
   LogOut,
   Package,
+  Printer,
+  QrCode,
   Receipt,
   RefreshCw,
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   UserCheck,
   Users,
   UtensilsCrossed,
   X,
 } from 'lucide-react';
+import QRCode from 'qrcode';
 import type {RealtimeChannel, Session} from '@supabase/supabase-js';
 import {AuthScreen} from './components/AuthScreen';
 import {CaissierView} from './components/CaissierView';
@@ -55,6 +62,24 @@ import {checkDatabaseInitialized, supabase} from './lib/supabase';
 import {LanguageSwitcher, useI18n} from './i18n/I18nContext';
 import {normalizeWhatsAppPhone} from './utils/whatsappClients';
 import {
+  beginSuperAdminTotpEnroll,
+  buildRecoveryCodesText,
+  checkSuperAdminLoginAllowed,
+  checkSuperAdminMfaSession,
+  clearStoredSaMfaToken,
+  confirmSuperAdminTotpEnroll,
+  fetchSuperAdminTotpStatus,
+  formatRecoveryCodeInput,
+  formatSaLockoutMessage,
+  isValidRecoveryCodeFormat,
+  readStoredSaMfaToken,
+  recordSuperAdminLoginFailure,
+  revokeSuperAdminMfaSession,
+  SA_GENERIC_ERROR,
+  verifySuperAdminRecoveryCode,
+  verifySuperAdminTotpCode,
+} from './utils/superAdminAuth';
+import {
   ApprovisionnementSchema,
   canAccessTab,
   ChambreSchema,
@@ -73,9 +98,11 @@ import {
   sanitizeMultilineText,
   sanitizeText,
   StockSchema,
+  StockUpdateSchema,
   TableReservationSchema,
   validateWithSchema,
 } from './lib/security';
+import {roundQty, safeQty} from './utils/stockUtils';
 import {
   DEFAULT_FORMULES,
   formatFCFA,
@@ -102,6 +129,7 @@ import {
   type Sejour,
   type SexeType,
   type StockItem,
+  type StockMouvement,
 } from './types/efa';
 
 type NavTab =
@@ -130,6 +158,7 @@ interface CachedWorkspace {
   menageTasks: MenageTask[];
   clientsWhatsApp?: ClientWhatsApp[];
   reservationsTables?: ReservationTable[];
+  stockMouvements?: StockMouvement[];
 }
 
 interface EmployeeSession {
@@ -245,11 +274,26 @@ export default function App() {
   const [employeeBlockedNotice, setEmployeeBlockedNotice] = useState<string | null>(null);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
 
-  // Hidden Super-Admin login form state
+  // Hidden Super-Admin login form state (Temps 1 + Temps 2 MFA)
   const [saEmail, setSaEmail] = useState('');
   const [saPassword, setSaPassword] = useState('');
   const [saLoading, setSaLoading] = useState(false);
   const [saError, setSaError] = useState<string | null>(null);
+  const [saMfaVerified, setSaMfaVerified] = useState(false);
+  const [saMfaChecking, setSaMfaChecking] = useState(false);
+  const [saTotpEnrolled, setSaTotpEnrolled] = useState<boolean | null>(null);
+  const [saTotpQrDataUrl, setSaTotpQrDataUrl] = useState('');
+  const [saTotpManualSecret, setSaTotpManualSecret] = useState('');
+  const [saTotpShowManualKey, setSaTotpShowManualKey] = useState(false);
+  const [saTotpCopiedSecret, setSaTotpCopiedSecret] = useState(false);
+  const [saTotpEnrollLoading, setSaTotpEnrollLoading] = useState(false);
+  const [saEnrollCodes, setSaEnrollCodes] = useState<string[] | null>(null);
+  const [saEnrollCodesAck, setSaEnrollCodesAck] = useState(false);
+  const [saEnrollCopiedCodes, setSaEnrollCopiedCodes] = useState(false);
+  const [saMfaCode, setSaMfaCode] = useState('');
+  const [saMfaVerifying, setSaMfaVerifying] = useState(false);
+  const [saUseRecoveryCode, setSaUseRecoveryCode] = useState(false);
+  const [saRecoveryInput, setSaRecoveryInput] = useState('');
 
   // Establishment workspace state
   const [etab, setEtab] = useState<Etablissement | null>(null);
@@ -266,6 +310,7 @@ export default function App() {
   const [menageTasks, setMenageTasks] = useState<MenageTask[]>([]);
   const [clientsWhatsApp, setClientsWhatsApp] = useState<ClientWhatsApp[]>([]);
   const [reservationsTables, setReservationsTables] = useState<ReservationTable[]>([]);
+  const [stockMouvements, setStockMouvements] = useState<StockMouvement[]>([]);
 
   // Active operator (can switch on shared POS via PIN)
   const [activeOperator, setActiveOperator] = useState<{
@@ -392,6 +437,7 @@ export default function App() {
     setMenageTasks(snap.menageTasks);
     setClientsWhatsApp(snap.clientsWhatsApp || []);
     setReservationsTables(snap.reservationsTables || []);
+    setStockMouvements(snap.stockMouvements || []);
     if (save) {
       saveCachedWorkspace<CachedWorkspace>(etabId, snap);
     }
@@ -463,6 +509,7 @@ export default function App() {
             menage?: MenageTask[];
             clients_whatsapp?: ClientWhatsApp[];
             reservations_tables?: ReservationTable[];
+            stock_mouvements?: StockMouvement[];
           };
           if (raw?.etab?.id) {
             applyWorkspaceSnapshot(etabId, {
@@ -480,6 +527,7 @@ export default function App() {
               menageTasks: raw.menage || [],
               clientsWhatsApp: raw.clients_whatsapp || [],
               reservationsTables: raw.reservations_tables || [],
+              stockMouvements: raw.stock_mouvements || [],
             });
             return {ok: true};
           } else if (!cached?.etab?.id) {
@@ -511,6 +559,7 @@ export default function App() {
           menRes,
           clientsRes,
           resTablesRes,
+          stockMouvRes,
         ] = await Promise.all([
           supabase.from('etablissements').select('*').eq('id', etabId).single(),
           supabase.from('employes').select('*').eq('etablissement_id', etabId).order('created_at'),
@@ -571,6 +620,12 @@ export default function App() {
             .order('date_reservation', {ascending: true})
             .order('heure_reservation', {ascending: true})
             .limit(300),
+          supabase
+            .from('stock_mouvements')
+            .select('*')
+            .eq('etablissement_id', etabId)
+            .order('created_at', {ascending: false})
+            .limit(200),
         ]);
 
         if (etabRes.error) {
@@ -594,6 +649,7 @@ export default function App() {
             menageTasks: (menRes.data || []) as MenageTask[],
             clientsWhatsApp: clientsRes.error ? [] : ((clientsRes.data || []) as ClientWhatsApp[]),
             reservationsTables: resTablesRes.error ? [] : ((resTablesRes.data || []) as ReservationTable[]),
+            stockMouvements: stockMouvRes.error ? [] : ((stockMouvRes.data || []) as StockMouvement[]),
           });
           return {ok: true};
         }
@@ -715,6 +771,91 @@ export default function App() {
     loadProfilAndData();
   }, [loadProfilAndData]);
 
+  const startFirstTimeTotpEnrollment = useCallback(async () => {
+    setSaTotpEnrollLoading(true);
+    setSaError(null);
+    try {
+      const enroll = await beginSuperAdminTotpEnroll(null);
+      if (!enroll.ok || !enroll.otpauthUri || !enroll.secretBase32) {
+        setSaError(enroll.error || 'Impossible de générer le QR code Google Authenticator.');
+        return;
+      }
+      const qrUrl = await QRCode.toDataURL(enroll.otpauthUri, {
+        width: 220,
+        margin: 2,
+        color: {dark: '#161614', light: '#FFFFFF'},
+      });
+      setSaTotpManualSecret(enroll.secretBase32);
+      setSaTotpQrDataUrl(qrUrl);
+    } catch {
+      setSaError('Impossible de générer le QR code Google Authenticator.');
+    } finally {
+      setSaTotpEnrollLoading(false);
+    }
+  }, []);
+
+  // Verify Super-Admin 2FA session server-side on mount/reload/URL change.
+  // Pre-2FA sessions and stolen JWTs without a valid server MFA token cannot open the dashboard.
+  useEffect(() => {
+    let cancelled = false;
+    const isSaSession =
+      isSuperAdminRoute &&
+      Boolean(session?.user) &&
+      isAuthorizedSuperAdminEmail(session?.user?.email) &&
+      profil?.role === 'super_admin';
+
+    if (!isSaSession) {
+      setSaMfaVerified(false);
+      setSaMfaChecking(false);
+      setSaTotpEnrolled(null);
+      return;
+    }
+
+    const verify = async () => {
+      setSaMfaChecking(true);
+      try {
+        const token = readStoredSaMfaToken();
+        if (token) {
+          const valid = await checkSuperAdminMfaSession(token);
+          if (cancelled) return;
+          if (valid) {
+            setSaTotpEnrolled(true);
+            setSaMfaVerified(true);
+            return;
+          }
+          clearStoredSaMfaToken();
+        }
+        if (cancelled) return;
+        setSaMfaVerified(false);
+        const status = await fetchSuperAdminTotpStatus();
+        if (cancelled) return;
+        if (status.migrationMissing) {
+          setSaTotpEnrolled(null);
+          setSaError(
+            status.error || 'La migration SQL Google Authenticator est requise avant la connexion.'
+          );
+          return;
+        }
+        if (!status.ok) {
+          setSaTotpEnrolled(null);
+          setSaError(status.error || 'Impossible de vérifier le statut Google Authenticator.');
+          return;
+        }
+        setSaTotpEnrolled(status.enrolled);
+        if (!status.enrolled && !saTotpQrDataUrl) {
+          await startFirstTimeTotpEnrollment();
+        }
+      } finally {
+        if (!cancelled) setSaMfaChecking(false);
+      }
+    };
+
+    void verify();
+    return () => {
+      cancelled = true;
+    };
+  }, [isSuperAdminRoute, session?.user, profil?.role, saTotpQrDataUrl, startFirstTimeTotpEnrollment]);
+
   // Realtime subscription (postgres_changes + cross-device Broadcast for PIN employees) + 5s fallback sync
   useEffect(() => {
     const etabId = etab?.id;
@@ -775,6 +916,13 @@ export default function App() {
       .on(
         'postgres_changes',
         {event: '*', schema: 'public', table: 'stock', filter: `etablissement_id=eq.${etabId}`},
+        () => {
+          void loadWorkspace(etabId);
+        }
+      )
+      .on(
+        'postgres_changes',
+        {event: '*', schema: 'public', table: 'stock_mouvements', filter: `etablissement_id=eq.${etabId}`},
         () => {
           void loadWorkspace(etabId);
         }
@@ -2263,6 +2411,41 @@ export default function App() {
     return {ok: true};
   };
 
+  const handleUpdateMenu = async (
+    id: string,
+    m: Omit<MenuItem, 'id' | 'created_at' | 'actif'>
+  ): Promise<{ok: boolean; error?: string}> => {
+    const validMenu = validateWithSchema(MenuSchema, {
+      ...m,
+      nom: sanitizeText(m.nom, 120),
+      photo_url: sanitizeImageUrl(m.photo_url),
+    });
+    if (!validMenu.ok) return {ok: false, error: validMenu.error};
+    const cleanMenu = {...validMenu.data, photo_url: validMenu.data.photo_url ?? null};
+    if (isEmployeeMode) {
+      return runEmployeeMutation(
+        'update_menu',
+        {id, ...cleanMenu} as unknown as Record<string, unknown>,
+        `Modification menu ${cleanMenu.nom}`
+      );
+    }
+    const {error} = await supabase
+      .from('menus')
+      .update({
+        nom: cleanMenu.nom,
+        categorie: cleanMenu.categorie,
+        prix: cleanMenu.prix,
+        cout_revient: cleanMenu.cout_revient,
+        photo_url: cleanMenu.photo_url,
+        recette: cleanMenu.recette,
+      })
+      .eq('id', id);
+    if (error) return {ok: false, error: error.message};
+    if (etab?.id) await loadWorkspace(etab.id);
+    broadcastWorkspaceChange('update_menu');
+    return {ok: true};
+  };
+
   const handleToggleMenuFlag = async (
     id: string,
     field: 'est_plat_du_jour' | 'est_epuise',
@@ -2297,18 +2480,140 @@ export default function App() {
       ...s,
       nom: sanitizeText(s.nom, 120),
       unite: sanitizeText(s.unite, 40),
+      quantite: roundQty(safeQty(s.quantite)),
+      seuil_alerte: roundQty(safeQty(s.seuil_alerte)),
+      photo_url: sanitizeImageUrl(s.photo_url),
     });
     if (!validStock.ok) return {ok: false, error: validStock.error};
+    const cleanStock = {
+      ...validStock.data,
+      photo_url: validStock.data.photo_url ?? null,
+    };
     if (isEmployeeMode) {
       return runEmployeeMutation(
         'create_stock',
-        validStock.data as unknown as Record<string, unknown>,
-        `Ajout stock ${validStock.data.nom}`
+        cleanStock as unknown as Record<string, unknown>,
+        `Ajout stock ${cleanStock.nom}`
       );
     }
-    const {error} = await supabase.from('stock').insert(validStock.data);
-    if (error) return {ok: false, error: error.message};
+    let insertRes = await supabase.from('stock').insert(cleanStock).select('*').single();
+    if (insertRes.error && insertRes.error.message.toLowerCase().includes('photo_url')) {
+      const {photo_url: _omitPhoto, ...withoutPhoto} = cleanStock;
+      insertRes = await supabase.from('stock').insert(withoutPhoto).select('*').single();
+    }
+    if (insertRes.error) return {ok: false, error: insertRes.error.message};
+    if (insertRes.data && cleanStock.quantite > 0) {
+      try {
+        await supabase.from('stock_mouvements').insert({
+          etablissement_id: cleanStock.etablissement_id,
+          stock_id: (insertRes.data as StockItem).id,
+          stock_nom: cleanStock.nom,
+          unite: cleanStock.unite,
+          type_mouvement: 'initial',
+          quantite_delta: cleanStock.quantite,
+          ancienne_quantite: 0,
+          nouvelle_quantite: cleanStock.quantite,
+          note: 'Stock initial',
+          cree_par: operatorName,
+        });
+      } catch {
+        // Table stock_mouvements optional before SQL migration is applied
+      }
+    }
     if (etab?.id) await loadWorkspace(etab.id);
+    broadcastWorkspaceChange('create_stock');
+    return {ok: true};
+  };
+
+  const handleUpdateStock = async (params: {
+    id: string;
+    etablissement_id: string;
+    nom: string;
+    categorie: StockItem['categorie'];
+    unite: string;
+    quantite: number;
+    ajout_quantite?: number;
+    seuil_alerte: number;
+    prix_achat_unitaire: number;
+    photo_url?: string | null;
+    note?: string | null;
+  }): Promise<{ok: boolean; error?: string}> => {
+    const valid = validateWithSchema(StockUpdateSchema, {
+      ...params,
+      nom: sanitizeText(params.nom, 120),
+      unite: sanitizeText(params.unite, 40),
+      quantite: roundQty(safeQty(params.quantite)),
+      ajout_quantite: roundQty(safeQty(params.ajout_quantite || 0)),
+      seuil_alerte: roundQty(safeQty(params.seuil_alerte)),
+      photo_url: sanitizeImageUrl(params.photo_url),
+      note: params.note ? sanitizeText(params.note, 300) : null,
+      cree_par: sanitizeText(operatorName, 120),
+    });
+    if (!valid.ok) return {ok: false, error: valid.error};
+    const data = valid.data;
+
+    if (isEmployeeMode) {
+      return runEmployeeMutation(
+        'update_stock',
+        {...data, photo_url: data.photo_url ?? null} as unknown as Record<string, unknown>,
+        `Modification stock ${data.nom}`
+      );
+    }
+
+    const currentItem = stock.find((st) => st.id === data.id);
+    const oldQty = safeQty(currentItem?.quantite ?? data.quantite);
+    const isQuickAdd = (data.ajout_quantite || 0) > 0;
+    const newQty = isQuickAdd ? roundQty(oldQty + (data.ajout_quantite || 0)) : roundQty(data.quantite);
+    const delta = Math.round((newQty - oldQty) * 1000) / 1000;
+
+    const patch: Record<string, unknown> = {
+      nom: data.nom,
+      categorie: data.categorie,
+      unite: data.unite,
+      quantite: newQty,
+      seuil_alerte: data.seuil_alerte,
+      prix_achat_unitaire: data.prix_achat_unitaire,
+      photo_url: data.photo_url ?? null,
+      updated_at: new Date().toISOString(),
+    };
+
+    let updRes = await supabase
+      .from('stock')
+      .update(patch)
+      .eq('id', data.id)
+      .eq('etablissement_id', data.etablissement_id);
+
+    if (updRes.error && updRes.error.message.toLowerCase().includes('photo_url')) {
+      const {photo_url: _omitPhoto, ...withoutPhoto} = patch;
+      updRes = await supabase
+        .from('stock')
+        .update(withoutPhoto)
+        .eq('id', data.id)
+        .eq('etablissement_id', data.etablissement_id);
+    }
+    if (updRes.error) return {ok: false, error: updRes.error.message};
+
+    if (Math.abs(delta) > 1e-9) {
+      try {
+        await supabase.from('stock_mouvements').insert({
+          etablissement_id: data.etablissement_id,
+          stock_id: data.id,
+          stock_nom: data.nom,
+          unite: data.unite,
+          type_mouvement: isQuickAdd ? 'ajout' : 'modification',
+          quantite_delta: delta,
+          ancienne_quantite: oldQty,
+          nouvelle_quantite: newQty,
+          note: data.note || (isQuickAdd ? 'Ajout rapide de stock' : 'Modification manuelle'),
+          cree_par: operatorName,
+        });
+      } catch {
+        // Table stock_mouvements optional before SQL migration is applied
+      }
+    }
+
+    if (etab?.id) await loadWorkspace(etab.id);
+    broadcastWorkspaceChange('update_stock');
     return {ok: true};
   };
 
@@ -2340,6 +2645,7 @@ export default function App() {
     const {error} = await supabase.from('approvisionnements').insert(validAppro.data);
     if (error) return {ok: false, error: error.message};
     if (etab?.id) await loadWorkspace(etab.id);
+    broadcastWorkspaceChange('approvisionner');
     return {ok: true};
   };
 
@@ -2456,6 +2762,69 @@ export default function App() {
     setPinError(null);
   };
 
+  const resetSaMfaUiState = () => {
+    setSaMfaVerified(false);
+    setSaMfaChecking(false);
+    setSaTotpEnrolled(null);
+    setSaTotpQrDataUrl('');
+    setSaTotpManualSecret('');
+    setSaTotpShowManualKey(false);
+    setSaTotpCopiedSecret(false);
+    setSaTotpEnrollLoading(false);
+    setSaEnrollCodes(null);
+    setSaEnrollCodesAck(false);
+    setSaEnrollCopiedCodes(false);
+    setSaMfaCode('');
+    setSaMfaVerifying(false);
+    setSaUseRecoveryCode(false);
+    setSaRecoveryInput('');
+  };
+
+  // Timeout d'inactivité (30 min) strictement réservé à la session Super Admin vérifiée (Étape 3).
+  // N'affecte jamais les sessions Patron / employés / clients en production.
+  useEffect(() => {
+    if (!isSuperAdminRoute || !saMfaVerified || !session?.user) return;
+    const IDLE_LIMIT_MS = 30 * 60 * 1000;
+    let timerId: number | undefined;
+    let lastReset = 0;
+
+    const handleIdleExpire = async () => {
+      try {
+        await revokeSuperAdminMfaSession(readStoredSaMfaToken());
+      } catch {
+        // Ignore network error during forced logout
+      }
+      resetSaMfaUiState();
+      setSaError('Session expirée pour inactivité.');
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Ignore signOut error
+      }
+      setProfil(null);
+    };
+
+    const scheduleReset = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastReset < 10_000) return;
+      lastReset = now;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => {
+        void handleIdleExpire();
+      }, IDLE_LIMIT_MS);
+    };
+
+    const onActivity = () => scheduleReset(false);
+    const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'scroll', 'touchstart'];
+    events.forEach((ev) => window.addEventListener(ev, onActivity, {passive: true}));
+    scheduleReset(true);
+
+    return () => {
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      events.forEach((ev) => window.removeEventListener(ev, onActivity));
+    };
+  }, [isSuperAdminRoute, saMfaVerified, session?.user]);
+
   const handleSignOut = async () => {
     if (employeeSession?.sessionToken?.startsWith('tok:') && isOnline) {
       try {
@@ -2463,6 +2832,10 @@ export default function App() {
       } catch {
         // Ignore server logout failure on network errors
       }
+    }
+    if (profil?.role === 'super_admin') {
+      await revokeSuperAdminMfaSession(readStoredSaMfaToken());
+      resetSaMfaUiState();
     }
     if (session) {
       await supabase.auth.signOut();
@@ -2472,50 +2845,258 @@ export default function App() {
     clearAllSensitiveClientStorage();
   };
 
-  // Hidden Super-Admin Sign-in (No confirmation, verified via VITE_SUPER_ADMIN_EMAIL)
+  // Hidden Super-Admin Sign-in — Temps 1 (Rate Limit Étape 1 + mot de passe -> Google Authenticator)
   const handleSuperAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaError(null);
-    const rl = checkRateLimit('sa_login', 5, 300_000);
-    if (!rl.allowed) {
-      setSaError(`Trop de tentatives. Patientez ${rl.retryAfterSec}s.`);
-      return;
-    }
-    const validLogin = validateWithSchema(PatronLoginSchema, {
-      email: saEmail.trim(),
-      password: saPassword,
-    });
-    if (!validLogin.ok) {
-      setSaError(validLogin.error);
-      return;
-    }
-    if (!SUPER_ADMIN_EMAIL_ENV) {
-      setSaError('Configuration Super-Admin manquante (VITE_SUPER_ADMIN_EMAIL).');
-      return;
-    }
-    if (validLogin.data.email.toLowerCase() !== SUPER_ADMIN_EMAIL_ENV) {
-      setSaError('Accès refusé : e-mail non autorisé.');
-      return;
-    }
+    const trimmedEmail = saEmail.trim().toLowerCase();
     setSaLoading(true);
     try {
+      // 1. Check server-side lockout FIRST (refuses even the correct password while locked)
+      const check = await checkSuperAdminLoginAllowed(trimmedEmail);
+      if (!check.allowed || check.locked) {
+        setSaError(formatSaLockoutMessage(check.retryAfterMinutes));
+        return;
+      }
+
+      // 2. Validate basic format without leaking details
+      const validLogin = validateWithSchema(PatronLoginSchema, {
+        email: trimmedEmail,
+        password: saPassword,
+      });
+      if (!validLogin.ok || !SUPER_ADMIN_EMAIL_ENV || trimmedEmail !== SUPER_ADMIN_EMAIL_ENV) {
+        const fail = await recordSuperAdminLoginFailure(trimmedEmail);
+        setSaError(
+          fail.locked ? formatSaLockoutMessage(fail.retryAfterMinutes) : SA_GENERIC_ERROR
+        );
+        return;
+      }
+
+      // 3. Authenticate against Supabase Auth
       const {data, error} = await supabase.auth.signInWithPassword({
         email: validLogin.data.email,
         password: validLogin.data.password,
       });
-      if (error) throw error;
-      if (!isAuthorizedSuperAdminEmail(data.user?.email)) {
-        await supabase.auth.signOut();
-        setSaError('Accès refusé.');
+      if (error || !isAuthorizedSuperAdminEmail(data.user?.email)) {
+        if (data?.user && !isAuthorizedSuperAdminEmail(data.user.email)) {
+          await supabase.auth.signOut();
+        }
+        const fail = await recordSuperAdminLoginFailure(trimmedEmail);
+        setSaError(
+          fail.locked ? formatSaLockoutMessage(fail.retryAfterMinutes) : SA_GENERIC_ERROR
+        );
         return;
       }
-      resetRateLimit('sa_login');
+
+      // 4. Clear password immediately, DO NOT open dashboard yet
+      setSaPassword('');
+      setSaMfaVerified(false);
+      setSaUseRecoveryCode(false);
+      setSaMfaCode('');
+      setSaRecoveryInput('');
+      clearStoredSaMfaToken();
       await loadProfilAndData();
-    } catch (err: unknown) {
-      setSaError(err instanceof Error ? err.message : 'Identifiants invalides');
+
+      // 5. Check Google Authenticator enrollment status (no email sent)
+      const status = await fetchSuperAdminTotpStatus();
+      if (status.migrationMissing) {
+        setSaTotpEnrolled(null);
+        setSaError(
+          status.error || 'La migration SQL Google Authenticator est requise avant la connexion.'
+        );
+        return;
+      }
+      if (!status.ok) {
+        setSaTotpEnrolled(null);
+        setSaError(status.error || 'Impossible de vérifier le statut Google Authenticator.');
+        return;
+      }
+      setSaTotpEnrolled(status.enrolled);
+      if (!status.enrolled) {
+        await startFirstTimeTotpEnrollment();
+      }
+    } catch {
+      const fail = await recordSuperAdminLoginFailure(trimmedEmail);
+      setSaError(
+        fail.locked ? formatSaLockoutMessage(fail.retryAfterMinutes) : SA_GENERIC_ERROR
+      );
     } finally {
       setSaLoading(false);
     }
+  };
+
+  // Hidden Super-Admin Sign-in — Première activation Google Authenticator (QR + confirmation 6 chiffres)
+  const handleSuperAdminConfirmTotpEnroll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaError(null);
+    setSaMfaVerifying(true);
+    try {
+      const res = await confirmSuperAdminTotpEnroll(saMfaCode, null);
+      if (res.ok && res.recoveryCodes && res.recoveryCodes.length === 8) {
+        setSaMfaCode('');
+        setSaTotpQrDataUrl('');
+        setSaTotpManualSecret('');
+        setSaTotpShowManualKey(false);
+        setSaTotpEnrolled(true);
+        setSaEnrollCodes(res.recoveryCodes);
+        setSaEnrollCodesAck(false);
+        setSaEnrollCopiedCodes(false);
+        return;
+      }
+      if (res.revoked && res.reason === 'max_attempts') {
+        await revokeSuperAdminMfaSession(readStoredSaMfaToken());
+        await supabase.auth.signOut();
+        setProfil(null);
+        resetSaMfaUiState();
+        setSaError(res.error || 'Trop de codes incorrects. Veuillez vous reconnecter.');
+        return;
+      }
+      setSaError(res.error || 'Code incorrect.');
+    } finally {
+      setSaMfaVerifying(false);
+    }
+  };
+
+  // Hidden Super-Admin Sign-in — Temps 2 (Vérification code Google Authenticator 6 chiffres)
+  const handleSuperAdminVerifyMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaError(null);
+    setSaMfaVerifying(true);
+    try {
+      const res = await verifySuperAdminTotpCode(saMfaCode);
+      if (res.ok) {
+        setSaMfaCode('');
+        setSaMfaVerified(true);
+        return;
+      }
+      if (res.revoked && res.reason === 'max_attempts') {
+        await revokeSuperAdminMfaSession(readStoredSaMfaToken());
+        await supabase.auth.signOut();
+        setProfil(null);
+        resetSaMfaUiState();
+        setSaError(res.error || 'Trop de codes incorrects. Veuillez vous reconnecter.');
+        return;
+      }
+      setSaError(res.error || 'Code incorrect.');
+    } finally {
+      setSaMfaVerifying(false);
+    }
+  };
+
+  // Hidden Super-Admin Sign-in — Temps 2 bis (Code de secours à usage unique)
+  const handleSuperAdminVerifyRecovery = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaError(null);
+    setSaMfaVerifying(true);
+    try {
+      const res = await verifySuperAdminRecoveryCode(saRecoveryInput);
+      if (res.ok) {
+        setSaRecoveryInput('');
+        setSaMfaCode('');
+        setSaUseRecoveryCode(false);
+        setSaMfaVerified(true);
+        return;
+      }
+      if (res.revoked && res.reason === 'max_attempts') {
+        await revokeSuperAdminMfaSession(readStoredSaMfaToken());
+        await supabase.auth.signOut();
+        setProfil(null);
+        resetSaMfaUiState();
+        setSaError(
+          res.error || 'Trop de codes de secours incorrects. Veuillez vous reconnecter.'
+        );
+        return;
+      }
+      setSaError(res.error || 'Code de secours incorrect.');
+    } finally {
+      setSaMfaVerifying(false);
+    }
+  };
+
+  const handleCopySaSecret = async () => {
+    if (!saTotpManualSecret) return;
+    try {
+      await navigator.clipboard.writeText(saTotpManualSecret);
+      setSaTotpCopiedSecret(true);
+      window.setTimeout(() => setSaTotpCopiedSecret(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const handleCopySaEnrollCodes = async () => {
+    if (!saEnrollCodes) return;
+    const text = buildRecoveryCodesText(saEnrollCodes);
+    try {
+      await navigator.clipboard.writeText(text);
+      setSaEnrollCopiedCodes(true);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setSaEnrollCopiedCodes(true);
+    }
+    window.setTimeout(() => setSaEnrollCopiedCodes(false), 2500);
+  };
+
+  const handleDownloadSaEnrollCodes = () => {
+    if (!saEnrollCodes) return;
+    const text = buildRecoveryCodesText(saEnrollCodes);
+    const blob = new Blob([text], {type: 'text/plain;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'efa-codes-secours-super-admin.txt';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePrintSaEnrollCodes = () => {
+    if (!saEnrollCodes) return;
+    let printRoot = document.getElementById('efa-print-root');
+    if (!printRoot) {
+      printRoot = document.createElement('div');
+      printRoot.id = 'efa-print-root';
+      document.body.appendChild(printRoot);
+    }
+    while (printRoot.firstChild) printRoot.removeChild(printRoot.firstChild);
+    const pre = document.createElement('pre');
+    pre.style.whiteSpace = 'pre-wrap';
+    pre.style.fontFamily = '"JetBrains Mono", ui-monospace, monospace';
+    pre.style.fontSize = '12px';
+    pre.style.lineHeight = '1.6';
+    pre.textContent = buildRecoveryCodesText(saEnrollCodes);
+    printRoot.appendChild(pre);
+
+    const cleanup = () => {
+      document.body.classList.remove('printing-ticket');
+      if (printRoot) {
+        while (printRoot.firstChild) printRoot.removeChild(printRoot.firstChild);
+      }
+      window.removeEventListener('afterprint', cleanup);
+    };
+    document.body.classList.add('printing-ticket');
+    window.addEventListener('afterprint', cleanup);
+    window.print();
+    window.setTimeout(cleanup, 1500);
+  };
+
+  const handleSuperAdminCancelMfa = async () => {
+    setSaError(null);
+    await revokeSuperAdminMfaSession(readStoredSaMfaToken());
+    if (session) {
+      await supabase.auth.signOut();
+    }
+    setProfil(null);
+    resetSaMfaUiState();
   };
 
   // --------------------------------------------------------------------------
@@ -2559,12 +3140,12 @@ export default function App() {
 
   // SECRET SUPER-ADMIN ROUTE: /#/super-admin ONLY
   if (isSuperAdminRoute) {
-    const isVerifiedSa =
+    const isSaAuthenticated =
       Boolean(session?.user) &&
       isAuthorizedSuperAdminEmail(session?.user?.email) &&
       profil?.role === 'super_admin';
 
-    if (!isVerifiedSa) {
+    if (!isSaAuthenticated) {
       return (
         <div className="min-h-screen bg-[#FAF9F6] text-[#161614] flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 sm:p-8 shadow-sm space-y-5">
@@ -2628,9 +3209,387 @@ export default function App() {
                 className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#161614] py-3.5 text-sm font-bold text-white hover:bg-stone-800 disabled:opacity-60 min-h-[52px]"
               >
                 <KeyRound className="w-4 h-4" />
-                {saLoading ? 'Connexion...' : 'Accéder à la console'}
+                {saLoading ? 'Vérification...' : 'Continuer'}
               </button>
             </form>
+          </div>
+        </div>
+      );
+    }
+
+    if (saMfaChecking) {
+      return (
+        <div className="min-h-screen bg-[#FAF9F6] text-[#161614] flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-8 shadow-sm text-center space-y-3">
+            <ShieldCheck className="w-8 h-8 text-emerald-700 mx-auto" />
+            <p className="text-sm font-semibold text-stone-700">Vérification de sécurité...</p>
+          </div>
+        </div>
+      );
+    }
+
+    // Affichage UNIQUE des 8 codes de secours après premier enrôlement Google Authenticator
+    if (saEnrollCodes) {
+      return (
+        <div className="min-h-screen bg-[#FAF9F6] text-[#161614] flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-lg rounded-2xl border border-stone-200 bg-white p-5 sm:p-6 space-y-5 shadow-xl my-auto">
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 text-emerald-800">
+                <ShieldCheck className="w-5 h-5 shrink-0" />
+                <h1 className="font-display text-lg font-bold text-[#161614]">
+                  Google Authenticator activé — Vos 8 codes de secours
+                </h1>
+              </div>
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs font-medium text-amber-900 leading-relaxed">
+                <strong>Important :</strong> notez-les, téléchargez-les ou imprimez-les et gardez-les en lieu sûr.
+                Chaque code ne sert qu’une seule fois si vous perdez votre téléphone.{' '}
+                <strong>Ils ne seront plus jamais affichés.</strong>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {saEnrollCodes.map((code, idx) => (
+                <div
+                  key={`${code}-${idx}`}
+                  className="rounded-xl border border-stone-200 bg-[#FAF9F6] px-3.5 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <span className="text-xs font-semibold text-stone-400 tabular-nums">{idx + 1}.</span>
+                  <span className="font-mono text-base font-bold tracking-wider text-[#161614] select-all">
+                    {code}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={handleCopySaEnrollCodes}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-xs font-semibold text-[#161614] hover:bg-stone-50 min-h-[44px]"
+              >
+                {saEnrollCopiedCodes ? (
+                  <>
+                    <Check className="w-4 h-4 text-emerald-700" />
+                    Copiés
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-4 h-4" />
+                    Copier
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadSaEnrollCodes}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-xs font-semibold text-[#161614] hover:bg-stone-50 min-h-[44px]"
+              >
+                <Download className="w-4 h-4" />
+                Télécharger (.txt)
+              </button>
+              <button
+                type="button"
+                onClick={handlePrintSaEnrollCodes}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-xs font-semibold text-[#161614] hover:bg-stone-50 min-h-[44px]"
+              >
+                <Printer className="w-4 h-4" />
+                Imprimer
+              </button>
+            </div>
+
+            <label className="flex items-start gap-2.5 rounded-xl border border-stone-200 bg-stone-50 p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={saEnrollCodesAck}
+                onChange={(e) => setSaEnrollCodesAck(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-stone-300 accent-[#0E8A55]"
+              />
+              <span className="text-xs font-semibold text-[#161614]">
+                Je les ai notés et enregistrés dans un endroit sûr.
+              </span>
+            </label>
+
+            <button
+              type="button"
+              disabled={!saEnrollCodesAck}
+              onClick={() => {
+                setSaEnrollCodes(null);
+                setSaEnrollCodesAck(false);
+                setSaEnrollCopiedCodes(false);
+                setSaMfaVerified(true);
+              }}
+              className="w-full rounded-xl bg-[#0E8A55] px-6 py-3.5 text-sm font-bold text-white hover:bg-[#0B7145] disabled:opacity-50 disabled:cursor-not-allowed min-h-[50px]"
+            >
+              Accéder au tableau de bord
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (!saMfaVerified) {
+      // Première activation : QR code Google Authenticator + clé manuelle + confirmation 6 chiffres
+      if (saTotpEnrolled === false) {
+        return (
+          <div className="min-h-screen bg-[#FAF9F6] text-[#161614] flex items-center justify-center p-4 overflow-y-auto">
+            <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 sm:p-7 shadow-sm space-y-5 my-auto">
+              <div className="flex flex-col items-center text-center space-y-2 border-b border-stone-100 pb-4">
+                <img
+                  src="/pwa-192x192.png"
+                  alt="EFA RESTO-LIVRO"
+                  className="w-28 h-auto object-contain"
+                />
+                <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-800 uppercase tracking-wider pt-1">
+                  <QrCode className="w-4 h-4" />
+                  Activer Google Authenticator
+                </div>
+                <p className="text-xs text-stone-600 leading-relaxed">
+                  Scannez ce QR code avec <strong>Google Authenticator</strong> sur votre téléphone.
+                  <br />
+                  Nom du compte : <strong className="text-[#161614]">Efa-Resto-Livro Super Admin</strong>
+                </p>
+              </div>
+
+              {saError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800">
+                  {saError}
+                </div>
+              )}
+
+              <div className="flex flex-col items-center gap-3">
+                {saTotpEnrollLoading ? (
+                  <div className="w-[220px] h-[220px] rounded-xl border border-stone-200 bg-stone-50 flex items-center justify-center text-xs text-stone-500">
+                    Génération du QR code...
+                  </div>
+                ) : saTotpQrDataUrl ? (
+                  <img
+                    src={saTotpQrDataUrl}
+                    alt="QR Code Google Authenticator Efa-Resto-Livro Super Admin"
+                    className="w-[220px] h-[220px] rounded-xl border border-stone-200 bg-white p-2"
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void startFirstTimeTotpEnrollment()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Régénérer le QR code
+                  </button>
+                )}
+
+                {saTotpManualSecret && (
+                  <div className="w-full space-y-2 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setSaTotpShowManualKey((v) => !v)}
+                      className="text-xs font-medium text-stone-500 hover:text-[#161614] underline underline-offset-2"
+                    >
+                      {saTotpShowManualKey
+                        ? 'Masquer la clé manuelle'
+                        : 'Impossible de scanner ? Afficher la clé manuelle'}
+                    </button>
+                    {saTotpShowManualKey && (
+                      <div className="rounded-xl border border-stone-200 bg-[#FAF9F6] p-3 flex items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-bold tracking-wider text-[#161614] break-all select-all text-left">
+                          {saTotpManualSecret}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySaSecret()}
+                          className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-stone-700 hover:bg-stone-50"
+                        >
+                          {saTotpCopiedSecret ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                          {saTotpCopiedSecret ? 'Copiée' : 'Copier'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <form onSubmit={handleSuperAdminConfirmTotpEnroll} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1.5">
+                    Code à 6 chiffres affiché dans Google Authenticator
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    required
+                    value={saMfaCode}
+                    onChange={(e) => {
+                      setSaError(null);
+                      setSaMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                    }}
+                    placeholder="000000"
+                    className="w-full rounded-xl border border-stone-300 px-3.5 py-3 text-center font-mono text-2xl font-bold tracking-[0.4em] focus:border-emerald-700 focus:outline-none min-h-[54px]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={saMfaVerifying || saMfaCode.length !== 6 || !saTotpManualSecret}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0E8A55] py-3.5 text-sm font-bold text-white hover:bg-[#0B7145] disabled:opacity-60 min-h-[52px]"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {saMfaVerifying ? 'Activation...' : 'Confirmer et activer'}
+                </button>
+              </form>
+
+              <div className="pt-2 border-t border-stone-100 text-center">
+                <button
+                  type="button"
+                  onClick={handleSuperAdminCancelMfa}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-stone-500 hover:text-stone-800 hover:bg-stone-100"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Retour à la connexion
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      // Connexion normale : Google Authenticator 6 chiffres (ou code de secours)
+      return (
+        <div className="min-h-screen bg-[#FAF9F6] text-[#161614] flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 sm:p-8 shadow-sm space-y-5">
+            <div className="flex flex-col items-center text-center space-y-2 border-b border-stone-100 pb-5">
+              <img
+                src="/pwa-192x192.png"
+                alt="EFA RESTO-LIVRO"
+                className="w-36 h-auto object-contain"
+              />
+              <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-800 uppercase tracking-wider pt-2">
+                {saUseRecoveryCode ? <KeyRound className="w-4 h-4" /> : <Smartphone className="w-4 h-4" />}
+                {saUseRecoveryCode ? 'Code de secours' : 'Google Authenticator'}
+              </div>
+              <p className="text-xs text-stone-600 leading-relaxed pt-1">
+                {saUseRecoveryCode ? (
+                  <>
+                    Saisissez l’un de vos codes de secours à usage unique (format{' '}
+                    <span className="font-mono font-bold text-[#161614]">XXXX-XXXX</span>).
+                  </>
+                ) : (
+                  <>
+                    Ouvrez <strong>Google Authenticator</strong> sur votre téléphone et saisissez le code à 6 chiffres affiché pour{' '}
+                    <span className="font-semibold text-[#161614]">Efa-Resto-Livro Super Admin</span>.
+                  </>
+                )}
+              </p>
+            </div>
+
+            {saError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800">
+                {saError}
+              </div>
+            )}
+
+            {saUseRecoveryCode ? (
+              <form onSubmit={handleSuperAdminVerifyRecovery} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1.5">
+                    Code de secours (usage unique)
+                  </label>
+                  <input
+                    type="text"
+                    autoComplete="one-time-code"
+                    autoCapitalize="characters"
+                    spellCheck={false}
+                    maxLength={9}
+                    required
+                    value={saRecoveryInput}
+                    onChange={(e) => {
+                      setSaError(null);
+                      setSaRecoveryInput(formatRecoveryCodeInput(e.target.value));
+                    }}
+                    placeholder="XXXX-XXXX"
+                    className="w-full rounded-xl border border-stone-300 px-3.5 py-3 text-center font-mono text-xl font-bold tracking-[0.2em] uppercase focus:border-emerald-700 focus:outline-none min-h-[54px]"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={saMfaVerifying || !isValidRecoveryCodeFormat(saRecoveryInput)}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#161614] py-3.5 text-sm font-bold text-white hover:bg-stone-800 disabled:opacity-60 min-h-[52px]"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {saMfaVerifying ? 'Vérification...' : 'Vérifier le code de secours'}
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleSuperAdminVerifyMfa} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-stone-700 mb-1.5">
+                    Code à 6 chiffres
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    required
+                    value={saMfaCode}
+                    onChange={(e) => {
+                      setSaError(null);
+                      setSaMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                    }}
+                    placeholder="000000"
+                    className="w-full rounded-xl border border-stone-300 px-3.5 py-3 text-center font-mono text-2xl font-bold tracking-[0.4em] focus:border-emerald-700 focus:outline-none min-h-[54px]"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={saMfaVerifying || saMfaCode.length !== 6 || saTotpEnrolled === null}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#161614] py-3.5 text-sm font-bold text-white hover:bg-stone-800 disabled:opacity-60 min-h-[52px]"
+                >
+                  <ShieldCheck className="w-4 h-4" />
+                  {saMfaVerifying ? 'Vérification...' : 'Vérifier'}
+                </button>
+              </form>
+            )}
+
+            <div className="space-y-3 pt-2 border-t border-stone-100">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
+                {saUseRecoveryCode ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSaError(null);
+                      setSaRecoveryInput('');
+                      setSaUseRecoveryCode(false);
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 px-3.5 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 min-h-[44px]"
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    Utiliser Google Authenticator
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSaError(null);
+                      setSaUseRecoveryCode(true);
+                    }}
+                    className="text-xs font-medium text-stone-500 hover:text-[#161614] underline underline-offset-2 text-left py-2"
+                  >
+                    Utiliser un code de secours
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleSuperAdminCancelMfa}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-stone-500 hover:text-stone-800 hover:bg-stone-100 min-h-[44px]"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Retour à la connexion
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       );
@@ -3025,6 +3984,7 @@ export default function App() {
                 <ServeurView
                   etab={etab}
                   menus={menus}
+                  stock={stock}
                   chambres={chambres}
                   sejoursActifs={sejours.filter((s) => s.statut === 'EN_COURS')}
                   commandes={commandes}
@@ -3060,6 +4020,8 @@ export default function App() {
               <ProtectedRoute allowed={canAccessTab('caissier', operatorRole, etab.formule)}>
                 <CaissierView
                   etab={etab}
+                  menus={menus}
+                  stock={stock}
                   commandes={commandes}
                   paiements={paiements}
                   livraisons={livraisons}
@@ -3167,6 +4129,7 @@ export default function App() {
                   formules={formules}
                   menus={menus}
                   stock={stock}
+                  stockMouvements={stockMouvements}
                   approvisionnements={approvisionnements}
                   clientsWhatsApp={clientsWhatsApp}
                   commandes={commandes}
@@ -3178,9 +4141,11 @@ export default function App() {
                   isPatron={isPatron}
                   readOnly={readOnlyState.readOnly}
                   onCreateMenu={handleCreateMenu}
+                  onUpdateMenu={handleUpdateMenu}
                   onToggleMenuFlag={handleToggleMenuFlag}
                   onDeleteMenu={handleDeleteMenu}
                   onCreateStock={handleCreateStock}
+                  onUpdateStock={handleUpdateStock}
                   onDeleteStock={handleDeleteStock}
                   onApprovisionner={handleApprovisionner}
                   onUpsertClientWhatsApp={handleUpsertClientWhatsApp}

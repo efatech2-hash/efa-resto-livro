@@ -1,14 +1,23 @@
-import React, {useCallback, useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
+  AlertTriangle,
   Ban,
   Building2,
+  Check,
   CheckCircle2,
+  Copy,
   CreditCard,
+  Download,
+  KeyRound,
+  Printer,
+  QrCode,
   RefreshCw,
   Search,
   ShieldCheck,
+  Smartphone,
   TrendingUp,
 } from 'lucide-react';
+import QRCode from 'qrcode';
 import {supabase} from '../lib/supabase';
 import {
   formatDateTime,
@@ -23,6 +32,19 @@ import {
   type FormuleId,
   type ModePaiement,
 } from '../types/efa';
+import {
+  beginSuperAdminTotpEnroll,
+  buildRecoveryCodesText,
+  confirmSuperAdminTotpEnroll,
+  fetchRecoveryCodesStatus,
+  fetchSuperAdminSecurityLogs,
+  formatSaAuditDuration,
+  formatSaAuditIp,
+  generateSuperAdminRecoveryCodes,
+  getSaAuditActionLabel,
+  readStoredSaMfaToken,
+  type SaSecurityLogRow,
+} from '../utils/superAdminAuth';
 
 interface SuperAdminDashboardProps {
   formules: Formule[];
@@ -35,6 +57,8 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
 }) => {
   const [etabs, setEtabs] = useState<Etablissement[]>([]);
   const [abonnements, setAbonnements] = useState<Abonnement[]>([]);
+  const [securityLogs, setSecurityLogs] = useState<SaSecurityLogRow[]>([]);
+  const [logsMigrationMissing, setLogsMigrationMissing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'actif' | 'essai' | 'impaye'>('all');
@@ -50,15 +74,102 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const [payRef, setPayRef] = useState('');
   const [submittingPay, setSubmittingPay] = useState(false);
 
+  // Étape 2 bis : codes de secours Super-Admin (jamais affichés après fermeture du modal)
+  const [recoveryStatus, setRecoveryStatus] = useState<{
+    remaining: number;
+    total: number;
+    hasEverGenerated: boolean;
+    migrationMissing: boolean;
+    loaded: boolean;
+  }>({
+    remaining: 0,
+    total: 8,
+    hasEverGenerated: false,
+    migrationMissing: false,
+    loaded: false,
+  });
+  const [generatedCodes, setGeneratedCodes] = useState<string[] | null>(null);
+  const [codesAcknowledged, setCodesAcknowledged] = useState(false);
+  const [confirmRegen, setConfirmRegen] = useState(false);
+  const [generatingCodes, setGeneratingCodes] = useState(false);
+  const [copiedCodes, setCopiedCodes] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+
+  // Réinitialisation Google Authenticator (uniquement après 2FA vérifiée)
+  const [confirmTotpReset, setConfirmTotpReset] = useState(false);
+  const [totpResetModal, setTotpResetModal] = useState<{
+    qrDataUrl: string;
+    secretBase32: string;
+  } | null>(null);
+  const [totpResetLoading, setTotpResetLoading] = useState(false);
+  const [totpResetCode, setTotpResetCode] = useState('');
+  const [totpResetConfirming, setTotpResetConfirming] = useState(false);
+  const [totpResetError, setTotpResetError] = useState<string | null>(null);
+  const [totpResetShowManual, setTotpResetShowManual] = useState(false);
+  const [totpResetCopiedKey, setTotpResetCopiedKey] = useState(false);
+
+  const autoGenAttemptedRef = useRef(false);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [{data: eData}, {data: aData}] = await Promise.all([
+      const mfaToken = readStoredSaMfaToken();
+      const [{data: eData}, {data: aData}, logsRes, recRes] = await Promise.all([
         supabase.from('etablissements').select('*').order('created_at', {ascending: false}),
         supabase.from('abonnements').select('*').order('created_at', {ascending: false}),
+        fetchSuperAdminSecurityLogs(50),
+        mfaToken ? fetchRecoveryCodesStatus(mfaToken) : Promise.resolve(null),
       ]);
       if (eData) setEtabs(eData as Etablissement[]);
       if (aData) setAbonnements(aData as Abonnement[]);
+      setSecurityLogs(logsRes.rows);
+      setLogsMigrationMissing(logsRes.migrationMissing);
+
+      if (recRes) {
+        if (recRes.migrationMissing) {
+          setRecoveryStatus({
+            remaining: 0,
+            total: 8,
+            hasEverGenerated: false,
+            migrationMissing: true,
+            loaded: true,
+          });
+        } else if (recRes.ok) {
+          setRecoveryStatus({
+            remaining: recRes.remaining,
+            total: recRes.total,
+            hasEverGenerated: recRes.hasEverGenerated,
+            migrationMissing: false,
+            loaded: true,
+          });
+          // Première activation 2FA : générer automatiquement 8 codes UNE SEULE FOIS si aucun n'existe encore
+          if (!recRes.hasEverGenerated && mfaToken && !autoGenAttemptedRef.current) {
+            autoGenAttemptedRef.current = true;
+            setGeneratingCodes(true);
+            setRecoveryError(null);
+            const genRes = await generateSuperAdminRecoveryCodes(mfaToken, false);
+            setGeneratingCodes(false);
+            if (genRes.ok && genRes.codes) {
+              setCopiedCodes(false);
+              setCodesAcknowledged(false);
+              setGeneratedCodes(genRes.codes);
+              setRecoveryStatus({
+                remaining: 8,
+                total: 8,
+                hasEverGenerated: true,
+                migrationMissing: false,
+                loaded: true,
+              });
+              const updatedLogs = await fetchSuperAdminSecurityLogs(50);
+              setSecurityLogs(updatedLogs.rows);
+            } else if (genRes.reason !== 'already_exists' && genRes.error) {
+              setRecoveryError(genRes.error);
+            }
+          }
+        } else if (recRes.error) {
+          setRecoveryError(recRes.error);
+        }
+      }
     } finally {
       setLoading(false);
     }
@@ -184,6 +295,129 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     setPayEtab(null);
     setPayRef('');
     await loadAll();
+  };
+
+  const handleGenerateRecoveryCodes = async (isRegeneration: boolean) => {
+    const mfaToken = readStoredSaMfaToken();
+    if (!mfaToken) {
+      setRecoveryError('Session 2FA expirée. Veuillez vous reconnecter.');
+      return;
+    }
+    setGeneratingCodes(true);
+    setRecoveryError(null);
+    try {
+      const res = await generateSuperAdminRecoveryCodes(mfaToken, isRegeneration);
+      if (!res.ok || !res.codes) {
+        setRecoveryError(res.error || 'Impossible de générer les codes de secours.');
+        return;
+      }
+      setConfirmRegen(false);
+      setCopiedCodes(false);
+      setCodesAcknowledged(false);
+      setGeneratedCodes(res.codes);
+      setRecoveryStatus({
+        remaining: 8,
+        total: 8,
+        hasEverGenerated: true,
+        migrationMissing: false,
+        loaded: true,
+      });
+      const updatedLogs = await fetchSuperAdminSecurityLogs(50);
+      setSecurityLogs(updatedLogs.rows);
+    } finally {
+      setGeneratingCodes(false);
+    }
+  };
+
+  const handleCopyCodes = async () => {
+    if (!generatedCodes) return;
+    const text = buildRecoveryCodesText(generatedCodes);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCodes(true);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopiedCodes(true);
+    }
+    window.setTimeout(() => setCopiedCodes(false), 2500);
+  };
+
+  const handleDownloadCodes = () => {
+    if (!generatedCodes) return;
+    const text = buildRecoveryCodesText(generatedCodes);
+    const blob = new Blob([text], {type: 'text/plain;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'efa-codes-secours-super-admin.txt';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const handlePrintCodes = () => {
+    if (!generatedCodes) return;
+    let printRoot = document.getElementById('efa-print-root');
+    if (!printRoot) {
+      printRoot = document.createElement('div');
+      printRoot.id = 'efa-print-root';
+      document.body.appendChild(printRoot);
+    }
+    while (printRoot.firstChild) {
+      printRoot.removeChild(printRoot.firstChild);
+    }
+    const pre = document.createElement('pre');
+    pre.style.whiteSpace = 'pre-wrap';
+    pre.style.fontFamily = '"JetBrains Mono", ui-monospace, monospace';
+    pre.style.fontSize = '12px';
+    pre.style.lineHeight = '1.6';
+    pre.textContent = buildRecoveryCodesText(generatedCodes);
+    printRoot.appendChild(pre);
+
+    const cleanup = () => {
+      document.body.classList.remove('printing-ticket');
+      if (printRoot) {
+        while (printRoot.firstChild) {
+          printRoot.removeChild(printRoot.firstChild);
+        }
+      }
+      window.removeEventListener('afterprint', cleanup);
+    };
+
+    document.body.classList.add('printing-ticket');
+    window.addEventListener('afterprint', cleanup);
+    window.print();
+    window.setTimeout(cleanup, 1500);
+  };
+
+  const handleCloseCodesModal = async () => {
+    if (!codesAcknowledged) return;
+    // Effacer immédiatement les codes en clair de la mémoire UI
+    setGeneratedCodes(null);
+    setCodesAcknowledged(false);
+    setCopiedCodes(false);
+    const mfaToken = readStoredSaMfaToken();
+    if (mfaToken) {
+      const recRes = await fetchRecoveryCodesStatus(mfaToken);
+      if (recRes.ok) {
+        setRecoveryStatus({
+          remaining: recRes.remaining,
+          total: recRes.total,
+          hasEverGenerated: recRes.hasEverGenerated,
+          migrationMissing: false,
+          loaded: true,
+        });
+      }
+    }
   };
 
   const renderStatusLabel = (etab: Etablissement, unpaid: boolean) => {
@@ -535,6 +769,269 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         </div>
       </section>
 
+      {/* Google Authenticator & 8 Codes de secours Super-Admin */}
+      <section className="rounded-xl border border-stone-200 bg-white p-5 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <Smartphone className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#161614]">
+                Google Authenticator & codes de secours
+              </h2>
+              <p className="text-xs text-stone-500 mt-0.5">
+                Les 8 codes de secours sont utilisables une seule fois chacun si votre téléphone ou Google Authenticator est inaccessible.
+              </p>
+            </div>
+          </div>
+
+          {!recoveryStatus.migrationMissing && recoveryStatus.loaded && (
+            <div className="text-left sm:text-right shrink-0">
+              <p className="text-sm font-bold text-[#161614] tabular-nums">
+                Codes de secours restants :{' '}
+                <span
+                  className={
+                    recoveryStatus.hasEverGenerated && recoveryStatus.remaining <= 2
+                      ? 'font-mono text-red-700'
+                      : 'font-mono text-emerald-800'
+                  }
+                >
+                  {recoveryStatus.remaining} / {recoveryStatus.total}
+                </span>
+              </p>
+            </div>
+          )}
+        </div>
+
+        {recoveryStatus.migrationMissing ? (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-800">
+            Migration SQL Google Authenticator & codes de secours en attente d’exécution dans Supabase (aucun impact sur les établissements clients).
+          </div>
+        ) : (
+          <>
+            {recoveryStatus.loaded &&
+              recoveryStatus.hasEverGenerated &&
+              recoveryStatus.remaining <= 2 && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-900 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                  <span>
+                    Attention : il ne vous reste que {recoveryStatus.remaining} code
+                    {recoveryStatus.remaining > 1 ? 's' : ''} de secours. Régénérez 8 nouveaux codes dès maintenant pour ne pas perdre l’accès.
+                  </span>
+                </div>
+              )}
+
+            {recoveryError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800">
+                {recoveryError}
+              </div>
+            )}
+
+            {confirmRegen ? (
+              <div className="rounded-xl border border-red-200 bg-red-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs font-semibold text-red-900">
+                  Les anciens codes non utilisés seront immédiatement annulés. Confirmez-vous la génération de 8 nouveaux codes ?
+                </p>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={generatingCodes}
+                    onClick={() => handleGenerateRecoveryCodes(true)}
+                    className="rounded-xl bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-60 min-h-[42px]"
+                  >
+                    {generatingCodes ? 'Génération...' : 'Confirmer'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={generatingCodes}
+                    onClick={() => setConfirmRegen(false)}
+                    className="rounded-xl border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 min-h-[42px]"
+                  >
+                    Annuler
+                  </button>
+                </div>
+              </div>
+            ) : confirmTotpReset ? (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs font-semibold text-amber-900">
+                  Un nouveau QR code sera affiché. L’ancien Google Authenticator et les anciens codes de secours ne seront annulés <strong>qu’après confirmation</strong> du nouveau code 6 chiffres.
+                </p>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={totpResetLoading}
+                    onClick={async () => {
+                      const mfaToken = readStoredSaMfaToken();
+                      if (!mfaToken) {
+                        setRecoveryError('Session 2FA expirée. Veuillez vous reconnecter.');
+                        setConfirmTotpReset(false);
+                        return;
+                      }
+                      setTotpResetLoading(true);
+                      setTotpResetError(null);
+                      try {
+                        const res = await beginSuperAdminTotpEnroll(mfaToken);
+                        if (!res.ok || !res.otpauthUri || !res.secretBase32) {
+                          setRecoveryError(res.error || 'Impossible de réinitialiser Google Authenticator.');
+                          return;
+                        }
+                        const qrDataUrl = await QRCode.toDataURL(res.otpauthUri, {
+                          width: 220,
+                          margin: 2,
+                          color: {dark: '#161614', light: '#FFFFFF'},
+                        });
+                        setTotpResetCode('');
+                        setTotpResetShowManual(false);
+                        setTotpResetCopiedKey(false);
+                        setConfirmTotpReset(false);
+                        setTotpResetModal({qrDataUrl, secretBase32: res.secretBase32});
+                      } catch {
+                        setRecoveryError('Impossible de générer le nouveau QR code.');
+                      } finally {
+                        setTotpResetLoading(false);
+                      }
+                    }}
+                    className="rounded-xl bg-[#161614] px-4 py-2 text-xs font-bold text-white hover:bg-stone-800 disabled:opacity-60 min-h-[42px]"
+                  >
+                    {totpResetLoading ? 'Préparation...' : 'Afficher le nouveau QR'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={totpResetLoading}
+                    onClick={() => setConfirmTotpReset(false)}
+                    className="rounded-xl border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 min-h-[42px]"
+                  >
+                    Annuler
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-stone-500">
+                  Pour votre sécurité, le secret TOTP et les codes existants ne sont jamais réaffichés.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={totpResetLoading || !recoveryStatus.loaded}
+                    onClick={() => {
+                      setRecoveryError(null);
+                      setConfirmTotpReset(true);
+                    }}
+                    className="inline-flex items-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-bold text-[#161614] hover:bg-stone-50 disabled:opacity-60 min-h-[44px]"
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                    Réinitialiser Google Authenticator
+                  </button>
+                  <button
+                    type="button"
+                    disabled={generatingCodes || !recoveryStatus.loaded}
+                    onClick={() => {
+                      setRecoveryError(null);
+                      if (recoveryStatus.hasEverGenerated) {
+                        setConfirmRegen(true);
+                      } else {
+                        handleGenerateRecoveryCodes(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-bold text-[#161614] hover:bg-stone-50 disabled:opacity-60 min-h-[44px]"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${generatingCodes ? 'animate-spin' : ''}`} />
+                    {generatingCodes
+                      ? 'Génération...'
+                      : recoveryStatus.hasEverGenerated
+                      ? 'Régénérer 8 nouveaux codes'
+                      : 'Générer 8 codes de secours'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </section>
+
+      {/* Journal de sécurité Super-Admin (visible uniquement par Super-Admin) */}
+      <section className="rounded-xl border border-stone-200 bg-white overflow-hidden">
+        <div className="p-4 sm:p-5 border-b border-stone-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0" />
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#161614]">
+                Journal de sécurité Super-Admin
+              </h2>
+              <p className="text-xs text-stone-500">
+                Tentatives échouées, blocages temporaires et connexions réussies (aucun mot de passe enregistré).
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={loadAll}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 min-h-[40px]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Actualiser
+          </button>
+        </div>
+
+        {logsMigrationMissing ? (
+          <div className="p-5 text-xs text-amber-800 bg-amber-50">
+            Migration SQL de sécurité en attente d’exécution dans Supabase (aucun impact sur les établissements clients).
+          </div>
+        ) : securityLogs.length === 0 ? (
+          <div className="p-8 text-center text-sm text-stone-500">
+            Aucun événement de connexion Super-Admin enregistré pour le moment.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs sm:text-sm">
+              <thead className="bg-[#FAF9F6] border-b border-stone-200 text-xs font-semibold text-stone-600">
+                <tr>
+                  <th className="px-4 py-3">Date / Heure</th>
+                  <th className="px-4 py-3">Événement</th>
+                  <th className="px-4 py-3">Identifiant</th>
+                  <th className="px-4 py-3">Adresse IP</th>
+                  <th className="px-4 py-3 text-right">Durée</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {securityLogs.map((row) => {
+                  const meta = getSaAuditActionLabel(row.action);
+                  const toneClass =
+                    meta.tone === 'success'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : meta.tone === 'danger'
+                      ? 'bg-red-50 text-red-800 border-red-200'
+                      : meta.tone === 'warn'
+                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                      : 'bg-stone-50 text-stone-700 border-stone-200';
+                  return (
+                    <tr key={row.id} className="hover:bg-stone-50/60">
+                      <td className="px-4 py-3 font-mono text-xs text-stone-600 whitespace-nowrap tabular-nums">
+                        {formatDateTime(row.created_at)}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span className={`inline-block rounded-lg border px-2 py-0.5 text-xs font-semibold ${toneClass}`}>
+                          {meta.label}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-stone-700 max-w-[200px] truncate">
+                        {row.actor}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs text-stone-600 whitespace-nowrap">
+                        {formatSaAuditIp(row)}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono text-xs text-stone-700 whitespace-nowrap tabular-nums">
+                        {formatSaAuditDuration(row)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       {/* Modal Enregistrer Paiement Abonnement */}
       {payEtab && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
@@ -625,6 +1122,245 @@ export const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal Affichage UNIQUE des 8 Codes de Secours */}
+      {generatedCodes && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 overflow-y-auto">
+          <div className="w-full max-w-lg rounded-2xl border border-stone-200 bg-white p-5 sm:p-6 space-y-5 shadow-2xl my-auto">
+            <div className="space-y-2">
+              <div className="flex items-center gap-2 text-emerald-800">
+                <KeyRound className="w-5 h-5 shrink-0" />
+                <h3 className="font-display text-lg font-bold text-[#161614]">
+                  Vos 8 codes de secours Super-Admin
+                </h3>
+              </div>
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs font-medium text-amber-900 leading-relaxed">
+                <strong>Important :</strong> notez-les, téléchargez-les ou imprimez-les et gardez-les en lieu sûr.
+                Chaque code ne sert qu’une seule fois. <strong>Ils ne seront plus jamais affichés</strong> après fermeture de cette fenêtre.
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {generatedCodes.map((code, idx) => (
+                <div
+                  key={`${code}-${idx}`}
+                  className="rounded-xl border border-stone-200 bg-[#FAF9F6] px-3.5 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <span className="text-xs font-semibold text-stone-400 tabular-nums">
+                    {idx + 1}.
+                  </span>
+                  <span className="font-mono text-base font-bold tracking-wider text-[#161614] select-all">
+                    {code}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={handleCopyCodes}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-xs font-semibold text-[#161614] hover:bg-stone-50 min-h-[44px]"
+              >
+                {copiedCodes ? (
+                  <>
+                    <Check className="w-4 h-4 text-emerald-700" />
+                    Copiés
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-4 h-4" />
+                    Copier
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadCodes}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-xs font-semibold text-[#161614] hover:bg-stone-50 min-h-[44px]"
+              >
+                <Download className="w-4 h-4" />
+                Télécharger (.txt)
+              </button>
+              <button
+                type="button"
+                onClick={handlePrintCodes}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-xs font-semibold text-[#161614] hover:bg-stone-50 min-h-[44px]"
+              >
+                <Printer className="w-4 h-4" />
+                Imprimer
+              </button>
+            </div>
+
+            <label className="flex items-start gap-2.5 rounded-xl border border-stone-200 bg-stone-50 p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={codesAcknowledged}
+                onChange={(e) => setCodesAcknowledged(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-stone-300 accent-[#0E8A55]"
+              />
+              <span className="text-xs font-semibold text-[#161614]">
+                Je les ai notés et enregistrés dans un endroit sûr.
+              </span>
+            </label>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={!codesAcknowledged}
+                onClick={handleCloseCodesModal}
+                className="w-full sm:w-auto rounded-xl bg-[#0E8A55] px-6 py-3 text-sm font-bold text-white hover:bg-[#0B7145] disabled:opacity-50 disabled:cursor-not-allowed min-h-[48px]"
+              >
+                Fermer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Réinitialisation Google Authenticator (uniquement après 2FA vérifiée) */}
+      {totpResetModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 overflow-y-auto">
+          <div className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-5 sm:p-6 space-y-5 shadow-2xl my-auto">
+            <div className="space-y-1.5 text-center">
+              <div className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-800 uppercase tracking-wider">
+                <QrCode className="w-4 h-4" />
+                Nouveau Google Authenticator
+              </div>
+              <h3 className="font-display text-lg font-bold text-[#161614]">
+                Scannez ce nouveau QR code
+              </h3>
+              <p className="text-xs text-stone-600 leading-relaxed">
+                Nom du compte : <strong>Efa-Resto-Livro Super Admin</strong>. L’ancien Authenticator et les anciens codes de secours seront annulés après validation.
+              </p>
+            </div>
+
+            {totpResetError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800">
+                {totpResetError}
+              </div>
+            )}
+
+            <div className="flex flex-col items-center gap-3">
+              <img
+                src={totpResetModal.qrDataUrl}
+                alt="Nouveau QR Code Google Authenticator"
+                className="w-[210px] h-[210px] rounded-xl border border-stone-200 bg-white p-2"
+              />
+              <button
+                type="button"
+                onClick={() => setTotpResetShowManual((v) => !v)}
+                className="text-xs font-medium text-stone-500 hover:text-[#161614] underline underline-offset-2"
+              >
+                {totpResetShowManual ? 'Masquer la clé manuelle' : 'Afficher la clé manuelle'}
+              </button>
+              {totpResetShowManual && (
+                <div className="w-full rounded-xl border border-stone-200 bg-[#FAF9F6] p-3 flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-bold tracking-wider text-[#161614] break-all select-all">
+                    {totpResetModal.secretBase32}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(totpResetModal.secretBase32);
+                        setTotpResetCopiedKey(true);
+                        window.setTimeout(() => setTotpResetCopiedKey(false), 2000);
+                      } catch {
+                        // Ignore clipboard failure
+                      }
+                    }}
+                    className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-stone-700"
+                  >
+                    {totpResetCopiedKey ? <Check className="w-3.5 h-3.5 text-emerald-700" /> : <Copy className="w-3.5 h-3.5" />}
+                    {totpResetCopiedKey ? 'Copiée' : 'Copier'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const mfaToken = readStoredSaMfaToken();
+                if (!mfaToken) {
+                  setTotpResetError('Session 2FA expirée.');
+                  return;
+                }
+                setTotpResetConfirming(true);
+                setTotpResetError(null);
+                try {
+                  const res = await confirmSuperAdminTotpEnroll(totpResetCode, mfaToken);
+                  if (!res.ok || !res.recoveryCodes || res.recoveryCodes.length !== 8) {
+                    setTotpResetError(res.error || 'Code incorrect.');
+                    return;
+                  }
+                  setTotpResetModal(null);
+                  setTotpResetCode('');
+                  setCopiedCodes(false);
+                  setCodesAcknowledged(false);
+                  setGeneratedCodes(res.recoveryCodes);
+                  setRecoveryStatus({
+                    remaining: 8,
+                    total: 8,
+                    hasEverGenerated: true,
+                    migrationMissing: false,
+                    loaded: true,
+                  });
+                  setFeedback('Google Authenticator réinitialisé. Notez vos 8 nouveaux codes de secours.');
+                  const updatedLogs = await fetchSuperAdminSecurityLogs(50);
+                  setSecurityLogs(updatedLogs.rows);
+                } finally {
+                  setTotpResetConfirming(false);
+                }
+              }}
+              className="space-y-4"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-stone-700 mb-1.5">
+                  Code à 6 chiffres du nouveau Authenticator
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  required
+                  value={totpResetCode}
+                  onChange={(e) => {
+                    setTotpResetError(null);
+                    setTotpResetCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  }}
+                  placeholder="000000"
+                  className="w-full rounded-xl border border-stone-300 px-3.5 py-3 text-center font-mono text-2xl font-bold tracking-[0.4em] focus:border-emerald-700 focus:outline-none min-h-[52px]"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={totpResetConfirming}
+                  onClick={() => {
+                    setTotpResetModal(null);
+                    setTotpResetCode('');
+                    setTotpResetError(null);
+                  }}
+                  className="rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 min-h-[44px]"
+                >
+                  Annuler
+                </button>
+                <button
+                  type="submit"
+                  disabled={totpResetConfirming || totpResetCode.length !== 6}
+                  className="rounded-xl bg-[#0E8A55] px-5 py-2.5 text-xs font-bold text-white hover:bg-[#0B7145] disabled:opacity-60 min-h-[44px]"
+                >
+                  {totpResetConfirming ? 'Validation...' : 'Confirmer et activer'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
     </div>

@@ -95,6 +95,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [loadingEmps, setLoadingEmps] = useState(false);
+  const [resetLoading, setResetLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
 
@@ -206,6 +207,35 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
   };
 
+  const handlePatronPasswordReset = async () => {
+    setError(null);
+    setInfo(null);
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError('Veuillez saisir votre adresse e-mail Patron pour recevoir le lien de réinitialisation.');
+      return;
+    }
+
+    const rl = checkRateLimit('patron_password_reset', 3, 900_000);
+    if (!rl.allowed) {
+      setError(`Trop de demandes de réinitialisation. Réessayez dans ${Math.ceil(rl.retryAfterSec / 60)} min.`);
+      return;
+    }
+
+    setResetLoading(true);
+    try {
+      await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+      });
+    } catch {
+      // Réponse volontairement générique pour éviter l'énumération d'e-mails
+    } finally {
+      setResetLoading(false);
+      setInfo(
+        'Si un compte Patron correspond à cet e-mail, un lien de réinitialisation vient d’être envoyé.'
+      );
+    }
+  };
   const handlePatronRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -500,6 +530,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <KeyRound className="w-4 h-4" />
                 {loading ? t('connecting') : t('loginPatronBtn')}
               </button>
+              <div className="pt-1 text-center">
+                <button
+                  type="button"
+                  disabled={resetLoading}
+                  onClick={() => void handlePatronPasswordReset()}
+                  className="text-xs font-medium text-stone-500 hover:text-[#0E8A55] underline underline-offset-2 disabled:opacity-50"
+                >
+                  {resetLoading ? 'Envoi en cours...' : 'Mot de passe oublié ? (Patron uniquement)'}
+                </button>
+              </div>
             </form>
           )}
 

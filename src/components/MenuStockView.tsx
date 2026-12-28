@@ -9,6 +9,7 @@ import {
   Loader2,
   MessageCircle,
   PackagePlus,
+  Pencil,
   Plus,
   Search,
   Trash2,
@@ -33,7 +34,18 @@ import {
   type Reservation,
   type Sejour,
   type StockItem,
+  type StockMouvement,
 } from '../types/efa';
+import {
+  estimateRemainingServings,
+  formatQty,
+  formatSignedQty,
+  getStockStatus,
+  isMovementToday,
+  roundQty,
+  safeQty,
+  STOCK_UNIT_OPTIONS,
+} from '../utils/stockUtils';
 import {useI18n} from '../i18n/I18nContext';
 import {
   buildMenuDuJourWhatsAppText,
@@ -60,6 +72,7 @@ interface MenuStockViewProps {
   formules: Formule[];
   menus: MenuItem[];
   stock: StockItem[];
+  stockMouvements?: StockMouvement[];
   approvisionnements: Approvisionnement[];
   clientsWhatsApp?: ClientWhatsApp[];
   commandes?: Commande[];
@@ -71,9 +84,23 @@ interface MenuStockViewProps {
   isPatron?: boolean;
   readOnly: boolean;
   onCreateMenu: (m: Omit<MenuItem, 'id' | 'created_at' | 'actif'>) => Promise<{ok: boolean; error?: string}>;
+  onUpdateMenu?: (id: string, m: Omit<MenuItem, 'id' | 'created_at' | 'actif'>) => Promise<{ok: boolean; error?: string}>;
   onToggleMenuFlag: (id: string, field: 'est_plat_du_jour' | 'est_epuise', val: boolean) => Promise<void>;
   onDeleteMenu: (id: string) => Promise<{ok: boolean; error?: string}>;
   onCreateStock: (s: Omit<StockItem, 'id' | 'updated_at'>) => Promise<{ok: boolean; error?: string}>;
+  onUpdateStock?: (params: {
+    id: string;
+    etablissement_id: string;
+    nom: string;
+    categorie: StockItem['categorie'];
+    unite: string;
+    quantite: number;
+    ajout_quantite?: number;
+    seuil_alerte: number;
+    prix_achat_unitaire: number;
+    photo_url?: string | null;
+    note?: string | null;
+  }) => Promise<{ok: boolean; error?: string}>;
   onDeleteStock: (id: string) => Promise<{ok: boolean; error?: string}>;
   onApprovisionner: (a: Omit<Approvisionnement, 'id' | 'created_at'>) => Promise<{ok: boolean; error?: string}>;
   onUpsertClientWhatsApp?: (params: {
@@ -92,6 +119,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   formules,
   menus,
   stock,
+  stockMouvements = [],
   approvisionnements,
   clientsWhatsApp = [],
   commandes = [],
@@ -103,9 +131,11 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   isPatron = true,
   readOnly,
   onCreateMenu,
+  onUpdateMenu,
   onToggleMenuFlag,
   onDeleteMenu,
   onCreateStock,
+  onUpdateStock,
   onDeleteStock,
   onApprovisionner,
   onUpsertClientWhatsApp,
@@ -122,10 +152,11 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     }
   }, [isPatron, subTab]);
 
-  // Menu form
+  // Menu form (Create & Edit existing)
   const [showNewMenu, setShowNewMenu] = useState(false);
+  const [editingMenu, setEditingMenu] = useState<MenuItem | null>(null);
   const [mNom, setMNom] = useState('');
-  const [mCat, setMCat] = useState<'boisson' | 'plat' | 'grillade'>('boisson');
+  const [mCat, setMCat] = useState<'boisson' | 'plat' | 'grillade'>(isBarOnly ? 'boisson' : 'plat');
   const [mPrix, setMPrix] = useState(1500);
   const [mCout, setMCout] = useState(700);
   const [mPhoto, setMPhoto] = useState('');
@@ -193,11 +224,31 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   }, [photoQuery, showNewMenu]);
 
   const openFreshNewMenuModal = () => {
+    setEditingMenu(null);
     setMNom('');
+    setMCat(isBarOnly ? 'boisson' : 'plat');
+    setMPrix(1500);
+    setMCout(700);
     setMPhoto('');
     setMRecette([]);
     setPhotoQuery('');
     setPhotoSearchCustom(false);
+    setPhotoResults([]);
+    setPhotoSearching(false);
+    setPhotoSearchedOnce(false);
+    setShowNewMenu(true);
+  };
+
+  const openEditMenuModal = (menu: MenuItem) => {
+    setEditingMenu(menu);
+    setMNom(menu.nom);
+    setMCat(menu.categorie);
+    setMPrix(menu.prix);
+    setMCout(menu.cout_revient || 0);
+    setMPhoto(menu.photo_url || '');
+    setMRecette(Array.isArray(menu.recette) ? menu.recette.map((r) => ({...r})) : []);
+    setPhotoQuery('');
+    setPhotoSearchCustom(true);
     setPhotoResults([]);
     setPhotoSearching(false);
     setPhotoSearchedOnce(false);
@@ -264,14 +315,132 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     reader.readAsDataURL(file);
   };
 
-  // Stock form
+  // Stock form (Create & Edit existing via Pencil)
   const [showNewStock, setShowNewStock] = useState(false);
+  const [editingStock, setEditingStock] = useState<StockItem | null>(null);
   const [sNom, setSNom] = useState('');
   const [sCat, setSCat] = useState<StockItem['categorie']>(isBarOnly ? 'boisson' : 'cuisine');
-  const [sUnite, setSUnite] = useState('bouteille');
-  const [sQty, setSQty] = useState(24);
-  const [sSeuil, setSSeuil] = useState(5);
-  const [sPrixAchat, setSPrixAchat] = useState(500);
+  const [sUnite, setSUnite] = useState('kilo');
+  const [sQty, setSQty] = useState(5);
+  const [sAjoutRapide, setSAjoutRapide] = useState<number>(0);
+  const [sSeuil, setSSeuil] = useState(1);
+  const [sPrixAchat, setSPrixAchat] = useState(0);
+  const [sPhoto, setSPhoto] = useState('');
+  const [sNote, setSNote] = useState('');
+  const [sPhotoBusy, setSPhotoBusy] = useState(false);
+  const stockGalleryInputRef = useRef<HTMLInputElement | null>(null);
+  const stockCameraInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Stock journal filters
+  const [journalScope, setJournalScope] = useState<'today' | 'all'>('today');
+  const [journalStockFilter, setJournalStockFilter] = useState<string>('all');
+  const [journalTypeFilter, setJournalTypeFilter] = useState<'all' | 'ajout' | 'vente' | 'modification'>('all');
+
+  const openNewStockModal = () => {
+    setEditingStock(null);
+    setSNom('');
+    setSCat(isBarOnly ? 'boisson' : 'cuisine');
+    setSUnite(isBarOnly ? 'bouteille' : 'kilo');
+    setSQty(0);
+    setSAjoutRapide(0);
+    setSSeuil(1);
+    setSPrixAchat(0);
+    setSPhoto('');
+    setSNote('');
+    setShowNewStock(true);
+  };
+
+  const openEditStockModal = (item: StockItem) => {
+    setEditingStock(item);
+    setSNom(item.nom);
+    setSCat(item.categorie);
+    setSUnite(item.unite);
+    setSQty(safeQty(item.quantite));
+    setSAjoutRapide(0);
+    setSSeuil(safeQty(item.seuil_alerte));
+    setSPrixAchat(Math.round(Number(item.prix_achat_unitaire || 0)));
+    setSPhoto(item.photo_url || '');
+    setSNote('');
+    setShowNewStock(true);
+  };
+
+  const handleStockPhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const rl = checkRateLimit('upload_stock_photo', 20, 60_000);
+    if (!rl.allowed) {
+      setFeedback(`Trop d’imports d’images. Patientez ${rl.retryAfterSec}s.`);
+      return;
+    }
+
+    setSPhotoBusy(true);
+    try {
+      const check = await validateImageUploadFile(file);
+      if (!check.ok) {
+        setFeedback(check.error);
+        setSPhotoBusy(false);
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onerror = () => {
+        setFeedback('Impossible de lire la photo sélectionnée. L’article peut être enregistré sans photo.');
+        setSPhotoBusy(false);
+      };
+      reader.onload = () => {
+        const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+        const safeRaw = sanitizeImageUrl(rawDataUrl);
+        if (!safeRaw) {
+          setFeedback('Format image non autorisé.');
+          setSPhotoBusy(false);
+          return;
+        }
+        const img = new Image();
+        img.onerror = () => {
+          setFeedback('Impossible de décoder cette image. Essayez une autre photo.');
+          setSPhotoBusy(false);
+        };
+        img.onload = () => {
+          try {
+            const maxDim = 560;
+            let {width, height} = img;
+            if (width > maxDim || height > maxDim) {
+              if (width >= height) {
+                height = Math.round((height * maxDim) / width);
+                width = maxDim;
+              } else {
+                width = Math.round((width * maxDim) / height);
+                height = maxDim;
+              }
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              setSPhoto(safeRaw);
+              setSPhotoBusy(false);
+              return;
+            }
+            ctx.drawImage(img, 0, 0, width, height);
+            const compressed = canvas.toDataURL('image/jpeg', 0.72);
+            setSPhoto(sanitizeImageUrl(compressed) || safeRaw);
+          } catch {
+            setSPhoto(safeRaw);
+          } finally {
+            setSPhotoBusy(false);
+          }
+        };
+        img.src = safeRaw;
+      };
+      reader.readAsDataURL(file);
+    } catch {
+      setFeedback('Erreur lors du traitement de la photo. Vous pouvez enregistrer sans photo.');
+      setSPhotoBusy(false);
+    }
+  };
 
   // Approvisionnement modal
   const [approStock, setApproStock] = useState<StockItem | null>(null);
@@ -287,14 +456,50 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   // Formules selected for WhatsApp info panel
   const [subFormule, setSubFormule] = useState<FormuleId>(etab.formule);
 
-  const lowStockItems = useMemo(
-    () => stock.filter((s) => Number(s.quantite) <= Number(s.seuil_alerte)),
+  const outOfStockItems = useMemo(
+    () => stock.filter((s) => getStockStatus(s) === 'FINI'),
     [stock]
   );
+
+  const lowStockItems = useMemo(
+    () => stock.filter((s) => getStockStatus(s) === 'BAS'),
+    [stock]
+  );
+
+  const filteredMovements = useMemo(() => {
+    return stockMouvements.filter((mv) => {
+      if (journalScope === 'today' && !isMovementToday(mv.created_at)) return false;
+      if (journalStockFilter !== 'all' && mv.stock_id !== journalStockFilter && mv.stock_nom !== journalStockFilter) {
+        return false;
+      }
+      if (journalTypeFilter !== 'all') {
+        if (journalTypeFilter === 'ajout' && mv.type_mouvement !== 'ajout' && mv.type_mouvement !== 'initial') {
+          return false;
+        }
+        if (journalTypeFilter !== 'ajout' && mv.type_mouvement !== journalTypeFilter) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [stockMouvements, journalScope, journalStockFilter, journalTypeFilter]);
 
   const handleAddMenu = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) return;
+    // Only keep recipe rows that reference a real stock item and positive quantity
+    const cleanedRecette: RecetteIngredient[] = mRecette
+      .filter((r) => r.stock_id && safeQty(r.quantite) > 0)
+      .map((r) => {
+        const st = stock.find((s) => s.id === r.stock_id);
+        return {
+          stock_id: r.stock_id,
+          nom: st?.nom || r.nom,
+          quantite: roundQty(safeQty(r.quantite)),
+          unite: st?.unite || r.unite,
+        };
+      });
+
     const candidate = {
       etablissement_id: etab.id,
       nom: sanitizeText(mNom, 120),
@@ -302,24 +507,33 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
       prix: Math.round(Number(mPrix)),
       cout_revient: Math.round(Number(mCout)),
       photo_url: sanitizeImageUrl(mPhoto),
-      est_plat_du_jour: false,
-      est_epuise: false,
-      recette: mRecette,
+      est_plat_du_jour: editingMenu?.est_plat_du_jour ?? false,
+      est_epuise: editingMenu?.est_epuise ?? false,
+      recette: cleanedRecette,
     };
     const valid = validateWithSchema(MenuSchema, candidate);
     if (!valid.ok) {
       setFeedback(valid.error);
       return;
     }
-    const res = await onCreateMenu({
-      ...valid.data,
-      photo_url: valid.data.photo_url ?? null,
-    });
+
+    const res =
+      editingMenu && onUpdateMenu
+        ? await onUpdateMenu(editingMenu.id, {
+            ...valid.data,
+            photo_url: valid.data.photo_url ?? null,
+          })
+        : await onCreateMenu({
+            ...valid.data,
+            photo_url: valid.data.photo_url ?? null,
+          });
     if (!res.ok) {
-      setFeedback(res.error || 'Erreur ajout produit');
+      setFeedback(res.error || 'Erreur enregistrement produit');
       return;
     }
+    const wasEdit = Boolean(editingMenu);
     setShowNewMenu(false);
+    setEditingMenu(null);
     setMNom('');
     setMPhoto('');
     setMRecette([]);
@@ -328,33 +542,78 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setPhotoResults([]);
     setPhotoSearching(false);
     setPhotoSearchedOnce(false);
-    setFeedback(`Produit « ${valid.data.nom} » ajouté au menu.`);
+    setFeedback(
+      wasEdit
+        ? `Produit « ${valid.data.nom} » mis à jour.`
+        : `Produit « ${valid.data.nom} » ajouté au menu.`
+    );
   };
 
   const handleAddStock = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) return;
+    const cleanUnite = sanitizeText(sUnite, 40) || 'pièce';
+    const cleanPhoto = sanitizeImageUrl(sPhoto);
+
+    if (editingStock && onUpdateStock) {
+      const ajout = roundQty(safeQty(sAjoutRapide));
+      const res = await onUpdateStock({
+        id: editingStock.id,
+        etablissement_id: etab.id,
+        nom: sanitizeText(sNom, 120),
+        categorie: sCat,
+        unite: cleanUnite,
+        quantite: roundQty(safeQty(sQty)),
+        ajout_quantite: ajout,
+        seuil_alerte: roundQty(safeQty(sSeuil)),
+        prix_achat_unitaire: Math.round(Math.max(0, Number(sPrixAchat) || 0)),
+        photo_url: cleanPhoto,
+        note: sanitizeText(sNote, 300) || null,
+      });
+      if (!res.ok) {
+        setFeedback(res.error || 'Erreur modification stock');
+        return;
+      }
+      setShowNewStock(false);
+      setEditingStock(null);
+      setSNom('');
+      setSPhoto('');
+      setSAjoutRapide(0);
+      setSNote('');
+      setFeedback(
+        ajout > 0
+          ? `Ajout rapide +${formatQty(ajout)} ${cleanUnite} sur « ${sanitizeText(sNom, 120)} ».`
+          : `Article « ${sanitizeText(sNom, 120)} » mis à jour.`
+      );
+      return;
+    }
+
     const candidate = {
       etablissement_id: etab.id,
       nom: sanitizeText(sNom, 120),
       categorie: sCat,
-      unite: sanitizeText(sUnite, 40),
-      quantite: Number(sQty),
-      seuil_alerte: Number(sSeuil),
-      prix_achat_unitaire: Math.round(Number(sPrixAchat)),
+      unite: cleanUnite,
+      quantite: roundQty(safeQty(sQty)),
+      seuil_alerte: roundQty(safeQty(sSeuil)),
+      prix_achat_unitaire: Math.round(Math.max(0, Number(sPrixAchat) || 0)),
+      photo_url: cleanPhoto,
     };
     const valid = validateWithSchema(StockSchema, candidate);
     if (!valid.ok) {
       setFeedback(valid.error);
       return;
     }
-    const res = await onCreateStock(valid.data);
+    const res = await onCreateStock({
+      ...valid.data,
+      photo_url: valid.data.photo_url ?? null,
+    });
     if (!res.ok) {
       setFeedback(res.error || 'Erreur ajout stock');
       return;
     }
     setShowNewStock(false);
     setSNom('');
+    setSPhoto('');
     setFeedback(`Article de stock « ${valid.data.nom} » enregistré.`);
   };
 
@@ -364,9 +623,9 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     const candidate = {
       etablissement_id: etab.id,
       stock_id: approStock.id,
-      quantite: Number(approQty),
-      prix_achat_unitaire: Math.round(Number(approPrixUnit)),
-      montant_total: Math.round(Number(approQty) * Number(approPrixUnit)),
+      quantite: roundQty(safeQty(approQty)),
+      prix_achat_unitaire: Math.round(Math.max(0, Number(approPrixUnit) || 0)),
+      montant_total: Math.round(safeQty(approQty) * Math.max(0, Number(approPrixUnit) || 0)),
       fournisseur: sanitizeText(approFournisseur, 120) || null,
       note: null,
       cree_par: sanitizeText(operatorName, 120),
@@ -386,7 +645,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
       setFeedback(res.error || 'Erreur approvisionnement');
       return;
     }
-    setFeedback(`Approvisionnement +${valid.data.quantite} ${approStock.unite} de ${approStock.nom} enregistré.`);
+    setFeedback(`Approvisionnement +${formatQty(valid.data.quantite)} ${approStock.unite} de ${approStock.nom} enregistré.`);
     setApproStock(null);
   };
 
@@ -533,6 +792,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
             {menus.map((m) => {
               const isConfirmDelete = confirmDeleteMenuId === m.id;
               const isBusyDelete = deletingId === m.id;
+              const remaining = estimateRemainingServings(m, stock);
               return (
                 <div key={m.id} className="rounded-2xl border border-stone-200 bg-white overflow-hidden flex flex-col justify-between">
                   <div className="flex gap-3 p-4">
@@ -552,15 +812,26 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                           <h3 className="font-display font-bold text-base text-[#161614] truncate">{m.nom}</h3>
                         </div>
                         {!readOnly && (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteMenuId(isConfirmDelete ? null : m.id)}
-                            title="Supprimer ce menu"
-                            aria-label={`Supprimer ${m.nom}`}
-                            className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 transition-colors shrink-0"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => openEditMenuModal(m)}
+                              title="Modifier ce plat et ses ingrédients"
+                              aria-label={`Modifier ${m.nom}`}
+                              className="p-1.5 rounded-lg text-stone-400 hover:text-emerald-700 hover:bg-emerald-50 transition-colors"
+                            >
+                              <Pencil className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteMenuId(isConfirmDelete ? null : m.id)}
+                              title="Supprimer ce menu"
+                              aria-label={`Supprimer ${m.nom}`}
+                              className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
                         )}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs tabular-nums">
@@ -569,7 +840,29 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                       </div>
                       {m.recette?.length > 0 && (
                         <p className="mt-1 text-[11px] text-stone-500 truncate">
-                          Recette : {m.recette.map((r) => `${r.quantite} ${r.nom}`).join(', ')}
+                          Ingrédients :{' '}
+                          {m.recette
+                            .map((r) => {
+                              const st = stock.find((s) => s.id === r.stock_id);
+                              const u = r.unite || st?.unite || '';
+                              return `${formatQty(r.quantite)}${u ? ` ${u}` : ''} ${st?.nom || r.nom}`;
+                            })
+                            .join(', ')}
+                        </p>
+                      )}
+                      {remaining !== null && (
+                        <p
+                          className={`mt-1 text-[11px] font-bold ${
+                            remaining === 0
+                              ? 'text-red-700'
+                              : remaining <= 3
+                              ? 'text-amber-700'
+                              : 'text-emerald-800'
+                          }`}
+                        >
+                          {remaining === 0
+                            ? 'Stock insuffisant (0 restant)'
+                            : `Reste environ ${remaining} ${m.categorie === 'boisson' ? (remaining > 1 ? 'boissons' : 'boisson') : remaining > 1 ? 'plats' : 'plat'}`}
                         </p>
                       )}
                     </div>
@@ -636,13 +929,25 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
       {/* TAB 2: STOCK & APPROVISIONNEMENTS */}
       {subTab === 'stock' && (
         <div className="space-y-5">
+          {outOfStockItems.length > 0 && (
+            <div className="rounded-xl border border-red-300 bg-red-50 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-sm font-bold text-red-900">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  Stock fini ({outOfStockItems.length}) :{' '}
+                  {outOfStockItems.map((s) => `${s.nom} (0 ${s.unite})`).join(', ')}
+                </span>
+              </div>
+            </div>
+          )}
+
           {lowStockItems.length > 0 && (
             <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-sm font-bold text-amber-900">
                 <AlertTriangle className="w-4 h-4 shrink-0" />
                 <span>
                   Alerte stock bas ({lowStockItems.length}) :{' '}
-                  {lowStockItems.map((s) => `${s.nom} (${s.quantite} ${s.unite})`).join(', ')}
+                  {lowStockItems.map((s) => `${s.nom} (${formatQty(s.quantite)} ${s.unite})`).join(', ')}
                 </span>
               </div>
             </div>
@@ -653,7 +958,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
             {!readOnly && (
               <button
                 type="button"
-                onClick={() => setShowNewStock(true)}
+                onClick={openNewStockModal}
                 className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#0E8A55] px-4 py-2 text-xs font-bold text-white min-h-[48px]"
               >
                 <Plus className="w-4 h-4" />
@@ -670,34 +975,61 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
               </div>
             ) : (
               stock.map((s) => {
-                const isLow = Number(s.quantite) <= Number(s.seuil_alerte);
+                const status = getStockStatus(s);
+                const safePhoto = sanitizeImageUrl(s.photo_url);
                 const isConfirmDelete = confirmDeleteStockId === s.id;
                 const isBusyDelete = deletingId === s.id;
                 return (
                   <div key={s.id} className="rounded-2xl border border-stone-200 bg-white p-4 space-y-3">
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="font-display text-base font-bold text-[#161614] truncate">{s.nom}</p>
-                        <p className="text-xs capitalize text-stone-500">{s.categorie}</p>
+                      <div className="flex items-center gap-3 min-w-0">
+                        {safePhoto && (
+                          <img
+                            src={safePhoto}
+                            alt={s.nom}
+                            referrerPolicy="no-referrer"
+                            className="w-12 h-12 rounded-xl object-cover border border-stone-200 shrink-0"
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <p className="font-display text-base font-bold text-[#161614] truncate">{s.nom}</p>
+                          <p className="text-xs capitalize text-stone-500">{s.categorie}</p>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-1 shrink-0">
                         <span
-                          className={`font-mono text-sm font-extrabold tabular-nums ${
-                            isLow ? 'text-red-700' : 'text-emerald-800'
+                          className={`font-mono text-xs font-extrabold tabular-nums px-2 py-1 rounded-lg ${
+                            status === 'FINI'
+                              ? 'bg-red-100 text-red-800'
+                              : status === 'BAS'
+                              ? 'bg-amber-100 text-amber-900'
+                              : 'text-emerald-800'
                           }`}
                         >
-                          {s.quantite} {s.unite} {isLow && '· BAS'}
+                          {formatQty(s.quantite)} {s.unite}
+                          {status === 'FINI' ? ' · FINI' : status === 'BAS' ? ' · BAS' : ''}
                         </span>
                         {!readOnly && (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteStockId(isConfirmDelete ? null : s.id)}
-                            title="Supprimer cet ingrédient"
-                            aria-label={`Supprimer ${s.nom}`}
-                            className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openEditStockModal(s)}
+                              title="Modifier ce produit stock"
+                              aria-label={`Modifier ${s.nom}`}
+                              className="p-1.5 rounded-lg text-stone-500 hover:text-emerald-700 hover:bg-emerald-50 transition-colors"
+                            >
+                              <Pencil className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteStockId(isConfirmDelete ? null : s.id)}
+                              title="Supprimer cet ingrédient"
+                              aria-label={`Supprimer ${s.nom}`}
+                              className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
@@ -726,7 +1058,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                     )}
 
                     <div className="flex items-center justify-between text-xs text-stone-500 border-t border-stone-100 pt-2">
-                      <span>Seuil : {s.seuil_alerte} {s.unite}</span>
+                      <span>Seuil : {formatQty(s.seuil_alerte)} {s.unite}</span>
                       <span className="font-mono font-semibold text-stone-700 tabular-nums">
                         Achat : {formatFCFA(s.prix_achat_unitaire)}
                       </span>
@@ -772,22 +1104,42 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                     </tr>
                   ) : (
                     stock.map((s) => {
-                      const isLow = Number(s.quantite) <= Number(s.seuil_alerte);
+                      const status = getStockStatus(s);
+                      const safePhoto = sanitizeImageUrl(s.photo_url);
                       const isConfirmDelete = confirmDeleteStockId === s.id;
                       const isBusyDelete = deletingId === s.id;
                       return (
                         <tr key={s.id}>
-                          <td className="px-4 py-3 font-semibold text-[#161614]">{s.nom}</td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-3">
+                              {safePhoto && (
+                                <img
+                                  src={safePhoto}
+                                  alt={s.nom}
+                                  referrerPolicy="no-referrer"
+                                  className="w-10 h-10 rounded-lg object-cover border border-stone-200 shrink-0"
+                                />
+                              )}
+                              <span className="font-semibold text-[#161614]">{s.nom}</span>
+                            </div>
+                          </td>
                           <td className="px-4 py-3 text-xs capitalize text-stone-500">{s.categorie}</td>
-                          <td
-                            className={`px-4 py-3 text-right font-mono font-bold tabular-nums ${
-                              isLow ? 'text-red-700' : 'text-emerald-800'
-                            }`}
-                          >
-                            {s.quantite} {s.unite} {isLow && '· BAS'}
+                          <td className="px-4 py-3 text-right font-mono font-bold tabular-nums">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-xs ${
+                                status === 'FINI'
+                                  ? 'bg-red-100 text-red-800'
+                                  : status === 'BAS'
+                                  ? 'bg-amber-100 text-amber-900'
+                                  : 'text-emerald-800'
+                              }`}
+                            >
+                              {formatQty(s.quantite)} {s.unite}
+                              {status === 'FINI' ? ' · FINI' : status === 'BAS' ? ' · BAS' : ''}
+                            </span>
                           </td>
                           <td className="px-4 py-3 text-right font-mono text-xs text-stone-500 tabular-nums">
-                            {s.seuil_alerte} {s.unite}
+                            {formatQty(s.seuil_alerte)} {s.unite}
                           </td>
                           <td className="px-4 py-3 text-right font-mono text-xs tabular-nums">
                             {formatFCFA(s.prix_achat_unitaire)}
@@ -815,6 +1167,17 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                                 </div>
                               ) : (
                                 <>
+                                  {!readOnly && (
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditStockModal(s)}
+                                      title="Modifier cet article (quantité, ajout rapide, unité, seuil, photo)"
+                                      aria-label={`Modifier ${s.nom}`}
+                                      className="p-2 rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300 transition-colors min-h-[44px] min-w-[40px] inline-flex items-center justify-center"
+                                    >
+                                      <Pencil className="w-4 h-4" />
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     disabled={readOnly}
@@ -851,6 +1214,109 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
             </div>
           </div>
 
+          {/* Journal quotidien du stock (Patron & Gérant uniquement) */}
+          <div className="rounded-2xl border border-stone-200 bg-white p-4 sm:p-5 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <h3 className="font-display text-base font-bold text-[#161614]">
+                Journal quotidien du stock
+              </h3>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="inline-flex rounded-lg bg-stone-100 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setJournalScope('today')}
+                    className={`rounded-md px-2.5 py-1 font-semibold ${
+                      journalScope === 'today' ? 'bg-white text-[#161614] shadow-sm' : 'text-stone-600'
+                    }`}
+                  >
+                    Aujourd’hui
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setJournalScope('all')}
+                    className={`rounded-md px-2.5 py-1 font-semibold ${
+                      journalScope === 'all' ? 'bg-white text-[#161614] shadow-sm' : 'text-stone-600'
+                    }`}
+                  >
+                    Tout
+                  </button>
+                </div>
+                <select
+                  value={journalStockFilter}
+                  onChange={(e) => setJournalStockFilter(e.target.value)}
+                  className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="all">Tous ingrédients</option>
+                  {stock.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.nom}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={journalTypeFilter}
+                  onChange={(e) => setJournalTypeFilter(e.target.value as typeof journalTypeFilter)}
+                  className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="all">Tous types</option>
+                  <option value="ajout">Ajouts / Entrées</option>
+                  <option value="vente">Ventes payées</option>
+                  <option value="modification">Modifications</option>
+                </select>
+              </div>
+            </div>
+
+            {filteredMovements.length === 0 ? (
+              <p className="text-xs text-stone-500 py-3">
+                Aucun mouvement enregistré pour cette période.
+              </p>
+            ) : (
+              <div className="space-y-2 text-xs max-h-80 overflow-y-auto pr-1">
+                {filteredMovements.slice(0, 50).map((mv) => {
+                  const isSale = mv.type_mouvement === 'vente';
+                  const isMod = mv.type_mouvement === 'modification';
+                  const badgeCls = isSale
+                    ? 'bg-blue-50 text-blue-800 border-blue-200'
+                    : isMod
+                    ? 'bg-stone-100 text-stone-700 border-stone-200'
+                    : 'bg-emerald-50 text-emerald-800 border-emerald-200';
+                  const label = isSale
+                    ? 'Vente'
+                    : isMod
+                    ? 'Modif'
+                    : mv.type_mouvement === 'initial'
+                    ? 'Initial'
+                    : 'Ajout';
+                  return (
+                    <div
+                      key={mv.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 border-b border-stone-100 pb-2"
+                    >
+                      <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className={`inline-block rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${badgeCls}`}>
+                          {label}
+                        </span>
+                        <strong className="text-[#161614]">{mv.stock_nom}</strong>
+                        <span className="font-mono font-bold tabular-nums text-stone-800">
+                          {isMod
+                            ? `${formatQty(mv.ancienne_quantite)} → ${formatQty(mv.nouvelle_quantite)} ${mv.unite}`
+                            : `${formatSignedQty(mv.quantite_delta)} ${mv.unite}`}
+                        </span>
+                        {mv.plat_nom && <span className="text-stone-600">· {mv.plat_nom}</span>}
+                        {mv.reference && <span className="font-mono text-[11px] text-stone-500">({mv.reference})</span>}
+                        {mv.note && !mv.plat_nom && <span className="text-stone-500">· {mv.note}</span>}
+                      </div>
+                      <span className="text-[11px] text-stone-500 shrink-0 tabular-nums">
+                        {formatDateTime(mv.created_at)}
+                        {mv.cree_par ? ` · ${mv.cree_par}` : ''}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {approvisionnements.length > 0 && (
             <div className="rounded-2xl border border-stone-200 bg-white p-5">
               <h3 className="font-display text-base font-bold text-[#161614] mb-3">
@@ -862,7 +1328,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                   return (
                     <div key={a.id} className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 border-b border-stone-100 pb-2">
                       <span>
-                        <strong>{st?.nom || 'Article'}</strong> (+{a.quantite} {st?.unite || ''}) ·{' '}
+                        <strong>{st?.nom || 'Article'}</strong> (+{formatQty(a.quantite)} {st?.unite || ''}) ·{' '}
                         {a.fournisseur || 'Fournisseur'} · {formatDateTime(a.created_at)}
                       </span>
                       <span className="font-mono font-bold tabular-nums">{formatFCFA(a.montant_total)}</span>
@@ -1007,10 +1473,15 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
             className="w-full max-w-[95vw] sm:max-w-lg max-h-[92vh] overflow-y-auto rounded-2xl border border-stone-200 bg-white p-4 sm:p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between gap-2">
-              <h3 className="font-display text-lg font-bold text-[#161614]">Ajouter un produit au menu</h3>
+              <h3 className="font-display text-lg font-bold text-[#161614]">
+                {editingMenu ? `Modifier · ${editingMenu.nom}` : 'Ajouter un produit au menu'}
+              </h3>
               <button
                 type="button"
-                onClick={() => setShowNewMenu(false)}
+                onClick={() => {
+                  setShowNewMenu(false);
+                  setEditingMenu(null);
+                }}
                 className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-stone-100"
               >
                 <X className="w-5 h-5 text-stone-400" />
@@ -1214,45 +1685,133 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
               )}
             </div>
 
-            {stock.length > 0 && (
-              <div className="space-y-2 border-t border-stone-100 pt-3">
+            <div className="space-y-2.5 border-t border-stone-100 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="block text-xs font-semibold text-stone-700">
-                  Recette (déduction automatique du stock lors de la validation)
+                  Ingrédients du stock (facultatif)
                 </label>
-                <div className="max-h-32 overflow-y-auto space-y-1.5">
-                  {stock.map((s) => {
-                    const existing = mRecette.find((r) => r.stock_id === s.id);
+                {stock.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const usedIds = new Set(mRecette.map((r) => r.stock_id));
+                      const preferredCat = mCat === 'boisson' ? 'boisson' : 'cuisine';
+                      const nextStock =
+                        stock.find((s) => s.categorie === preferredCat && !usedIds.has(s.id)) ||
+                        stock.find((s) => !usedIds.has(s.id)) ||
+                        stock[0];
+                      if (!nextStock) return;
+                      setMRecette((prev) => [
+                        ...prev,
+                        {
+                          stock_id: nextStock.id,
+                          nom: nextStock.nom,
+                          quantite: mCat === 'boisson' ? 1 : 0.5,
+                          unite: nextStock.unite,
+                        },
+                      ]);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-700 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-100"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Ajouter un ingrédient
+                  </button>
+                )}
+              </div>
+
+              {mCat === 'boisson' && (
+                <p className="text-[11px] text-stone-500">
+                  Boisson liée : 1 boisson vendue et payée = -1 unité du stock lié.
+                </p>
+              )}
+
+              {stock.length === 0 ? (
+                <p className="text-[11px] text-stone-500">
+                  Aucun article de stock enregistré pour le moment. Vous pouvez enregistrer ce produit maintenant et lier des ingrédients plus tard.
+                </p>
+              ) : mRecette.length === 0 ? (
+                <p className="text-[11px] text-stone-500">
+                  Aucun ingrédient lié (ce produit se vendra normalement sans modifier le stock).
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-52 overflow-y-auto pr-0.5">
+                  {mRecette.map((row, idx) => {
+                    const selectedStock = stock.find((s) => s.id === row.stock_id);
+                    const unitLabel = selectedStock?.unite || row.unite || '';
                     return (
-                      <div key={s.id} className="flex items-center justify-between text-xs">
-                        <span>
-                          {s.nom} ({s.unite})
-                        </span>
-                        <input
-                          type="number"
-                          step="0.1"
-                          min={0}
-                          value={existing?.quantite || 0}
+                      <div
+                        key={`${row.stock_id}-${idx}`}
+                        className="flex flex-wrap sm:flex-nowrap items-center gap-2 rounded-xl border border-stone-200 bg-[#FAF9F6] p-2"
+                      >
+                        <select
+                          value={row.stock_id}
                           onChange={(e) => {
-                            const qty = Number(e.target.value);
-                            setMRecette((prev) => {
-                              const filtered = prev.filter((r) => r.stock_id !== s.id);
-                              if (qty > 0) return [...filtered, {stock_id: s.id, nom: s.nom, quantite: qty}];
-                              return filtered;
-                            });
+                            const nextId = e.target.value;
+                            const st = stock.find((s) => s.id === nextId);
+                            if (!st) return;
+                            setMRecette((prev) =>
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? {...item, stock_id: st.id, nom: st.nom, unite: st.unite}
+                                  : item
+                              )
+                            );
                           }}
-                          className="w-20 rounded border border-stone-300 px-2 py-1 text-right font-mono"
-                        />
+                          className="flex-1 min-w-[140px] rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs font-medium min-h-[40px]"
+                        >
+                          {stock.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.nom} ({formatQty(s.quantite)} {s.unite})
+                            </option>
+                          ))}
+                        </select>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <input
+                            type="number"
+                            step="any"
+                            min={0.001}
+                            value={row.quantite}
+                            onChange={(e) => {
+                              const raw = e.target.value.replace(',', '.');
+                              const val = Number(raw);
+                              setMRecette((prev) =>
+                                prev.map((item, i) =>
+                                  i === idx
+                                    ? {...item, quantite: Number.isFinite(val) ? val : 0}
+                                    : item
+                                )
+                              );
+                            }}
+                            aria-label={`Quantité pour 1 ${mCat === 'boisson' ? 'boisson' : 'plat'}`}
+                            className="w-20 rounded-lg border border-stone-300 bg-white px-2 py-2 text-right font-mono text-xs min-h-[40px]"
+                          />
+                          <span className="text-[11px] font-semibold text-stone-600 min-w-[42px] truncate">
+                            {unitLabel}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setMRecette((prev) => prev.filter((_, i) => i !== idx))}
+                            title="Retirer cet ingrédient"
+                            aria-label="Retirer cet ingrédient"
+                            className="p-2 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 min-h-[40px]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
                 </div>
-              </div>
-            )}
+              )}
+            </div>
 
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => setShowNewMenu(false)}
+                onClick={() => {
+                  setShowNewMenu(false);
+                  setEditingMenu(null);
+                }}
                 className="rounded-xl border border-stone-300 px-4 py-2.5 text-xs font-semibold text-stone-700 min-h-[46px]"
               >
                 Annuler
@@ -1261,23 +1820,31 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                 type="submit"
                 className="flex-1 rounded-xl bg-[#0E8A55] py-2.5 px-4 text-sm font-bold text-white hover:bg-[#0B7145] min-h-[46px]"
               >
-                Enregistrer dans le Menu
+                {editingMenu ? 'Enregistrer les modifications' : 'Enregistrer dans le Menu'}
               </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* Modal Nouveau Stock */}
+      {/* Modal Stock (Nouveau & Modifier avec photo facultative + options unités + ajout rapide) */}
       {showNewStock && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 sm:p-4 overflow-y-auto">
           <form
             onSubmit={handleAddStock}
-            className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-6 space-y-4 shadow-xl"
+            className="w-full max-w-md max-h-[92vh] overflow-y-auto rounded-2xl border border-stone-200 bg-white p-5 sm:p-6 space-y-4 shadow-xl"
           >
             <div className="flex items-center justify-between">
-              <h3 className="font-display text-lg font-bold">Nouvel article de stock</h3>
-              <button type="button" onClick={() => setShowNewStock(false)}>
+              <h3 className="font-display text-lg font-bold">
+                {editingStock ? `Modifier · ${editingStock.nom}` : 'Nouvel article de stock'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowNewStock(false);
+                  setEditingStock(null);
+                }}
+              >
                 <X className="w-5 h-5 text-stone-400" />
               </button>
             </div>
@@ -1289,7 +1856,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                   required
                   value={sNom}
                   onChange={(e) => setSNom(e.target.value)}
-                  placeholder="Ex : Riz parfumé, Poulet, Castel..."
+                  placeholder="Ex : Riz, Huile, Tomate, Poisson, Castel..."
                   className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
                 />
               </div>
@@ -1312,27 +1879,76 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                   required
                   value={sUnite}
                   onChange={(e) => setSUnite(e.target.value)}
-                  placeholder="kg, L, bouteille, unité"
+                  placeholder="kilo, litre, pièce..."
                   className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
                 />
               </div>
+              <div className="col-span-2 flex flex-wrap gap-1.5">
+                {STOCK_UNIT_OPTIONS.map((unitOpt) => (
+                  <button
+                    key={unitOpt}
+                    type="button"
+                    onClick={() => setSUnite(unitOpt)}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      sUnite.trim().toLowerCase() === unitOpt
+                        ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+                        : 'border-stone-200 bg-stone-50 text-stone-600 hover:bg-stone-100'
+                    }`}
+                  >
+                    {unitOpt}
+                  </button>
+                ))}
+              </div>
+
+              {editingStock ? (
+                <div className="col-span-2 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-emerald-950">Ajout rapide (ne remplace pas l’ancien stock)</span>
+                    <span className="font-mono font-bold text-emerald-900">
+                      Actuel : {formatQty(editingStock.quantite)} {sUnite || editingStock.unite}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      step="any"
+                      min={0}
+                      value={sAjoutRapide}
+                      onChange={(e) => setSAjoutRapide(Number(e.target.value.replace(',', '.')) || 0)}
+                      placeholder="Ex : 5"
+                      className="w-28 rounded-lg border border-emerald-300 bg-white px-3 py-2 text-sm font-mono"
+                    />
+                    <span className="text-xs font-semibold text-emerald-900">
+                      {safeQty(sAjoutRapide) > 0
+                        ? `Nouveau total : ${formatQty(roundQty(safeQty(editingStock.quantite) + safeQty(sAjoutRapide)))} ${sUnite || editingStock.unite}`
+                        : `Ex : +5 ${sUnite || editingStock.unite}`}
+                    </span>
+                  </div>
+                </div>
+              ) : null}
+
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Quantité initiale</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  {editingStock ? 'Corriger quantité exacte' : 'Quantité en stock'}
+                </label>
                 <input
                   type="number"
-                  step="0.1"
+                  step="any"
+                  min={0}
+                  disabled={Boolean(editingStock && safeQty(sAjoutRapide) > 0)}
                   value={sQty}
-                  onChange={(e) => setSQty(Number(e.target.value))}
-                  className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm font-mono"
+                  onChange={(e) => setSQty(Number(e.target.value.replace(',', '.')) || 0)}
+                  className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm font-mono disabled:bg-stone-100 disabled:text-stone-400"
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Seuil alerte</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">Seuil stock bas</label>
                 <input
                   type="number"
-                  step="0.1"
+                  step="any"
+                  min={0}
                   value={sSeuil}
-                  onChange={(e) => setSSeuil(Number(e.target.value))}
+                  onChange={(e) => setSSeuil(Number(e.target.value.replace(',', '.')) || 0)}
                   className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm font-mono"
                 />
               </div>
@@ -1340,17 +1956,91 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                 <label className="block text-xs font-semibold text-stone-700 mb-1">Prix d’achat unitaire (F)</label>
                 <input
                   type="number"
+                  min={0}
                   value={sPrixAchat}
-                  onChange={(e) => setSPrixAchat(Number(e.target.value))}
+                  onChange={(e) => setSPrixAchat(Number(e.target.value) || 0)}
                   className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm font-mono"
                 />
+              </div>
+
+              {editingStock && (
+                <div className="col-span-2">
+                  <label className="block text-xs font-semibold text-stone-700 mb-1">Note / motif (facultatif)</label>
+                  <input
+                    type="text"
+                    value={sNote}
+                    onChange={(e) => setSNote(e.target.value)}
+                    placeholder="Ex : Rachat sac riz, inventaire du soir..."
+                    className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                  />
+                </div>
+              )}
+
+              {/* Photo facultative du produit stock */}
+              <div className="col-span-2 space-y-2 border-t border-stone-100 pt-3">
+                <label className="block text-xs font-semibold text-stone-700">
+                  Photo du produit (facultatif)
+                </label>
+                <input
+                  ref={stockCameraInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  capture="environment"
+                  onChange={(e) => void handleStockPhotoSelect(e)}
+                  className="hidden"
+                />
+                <input
+                  ref={stockGalleryInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={(e) => void handleStockPhotoSelect(e)}
+                  className="hidden"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={sPhotoBusy}
+                    onClick={() => stockCameraInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-700 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 min-h-[42px]"
+                  >
+                    <Camera className="w-4 h-4 shrink-0" />
+                    <span>{sPhotoBusy ? '...' : 'Caméra'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={sPhotoBusy}
+                    onClick={() => stockGalleryInputRef.current?.click()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-50 min-h-[42px]"
+                  >
+                    <ImagePlus className="w-4 h-4 shrink-0" />
+                    <span>{sPhotoBusy ? '...' : 'Choisir photo'}</span>
+                  </button>
+                </div>
+                {sanitizeImageUrl(sPhoto) && (
+                  <div className="relative w-full h-32 rounded-xl overflow-hidden border border-stone-200 bg-stone-100">
+                    <img
+                      src={sanitizeImageUrl(sPhoto) || ''}
+                      alt={sNom || 'Photo produit stock'}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setSPhoto('')}
+                      className="absolute top-2 right-2 rounded-lg bg-black/65 hover:bg-black/80 px-2 py-1 text-[11px] font-bold text-white"
+                    >
+                      Retirer
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
             <button
               type="submit"
-              className="w-full rounded-xl bg-[#0E8A55] py-3 text-sm font-bold text-white"
+              disabled={sPhotoBusy}
+              className="w-full rounded-xl bg-[#0E8A55] py-3 text-sm font-bold text-white disabled:opacity-50"
             >
-              Créer l’article en stock
+              {editingStock ? 'Enregistrer les modifications' : 'Créer l’article en stock'}
             </button>
           </form>
         </div>

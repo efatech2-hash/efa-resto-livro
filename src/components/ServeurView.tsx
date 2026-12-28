@@ -1,5 +1,6 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
+  AlertTriangle,
   BedDouble,
   Bell,
   CalendarClock,
@@ -32,6 +33,7 @@ import {
   type RoleType,
   type Sejour,
   type SexeType,
+  type StockItem,
 } from '../types/efa';
 import {useI18n} from '../i18n/I18nContext';
 import {playSoftNotificationTone} from '../utils/ticketPdf';
@@ -41,6 +43,11 @@ import {
   downloadMenuDuJourImage,
   openWhatsAppUrl,
 } from '../utils/whatsappClients';
+import {
+  estimateRemainingServings,
+  formatQty,
+  getInsufficientStockWarnings,
+} from '../utils/stockUtils';
 import {RoomChargeVerificationModal} from './RoomChargeVerificationModal';
 import {
   checkRateLimit,
@@ -52,6 +59,7 @@ import {
 interface ServeurViewProps {
   etab: Etablissement;
   menus: MenuItem[];
+  stock?: StockItem[];
   chambres: Chambre[];
   sejoursActifs: Sejour[];
   commandes: Commande[];
@@ -76,6 +84,7 @@ interface ServeurViewProps {
 export const ServeurView: React.FC<ServeurViewProps> = ({
   etab,
   menus,
+  stock = [],
   chambres,
   sejoursActifs,
   commandes,
@@ -238,6 +247,11 @@ export const ServeurView: React.FC<ServeurViewProps> = ({
   );
 
   const totalQty = useMemo(() => cart.reduce((sum, item) => sum + item.quantite, 0), [cart]);
+
+  const cartStockWarnings = useMemo(
+    () => getInsufficientStockWarnings(cart, stock, menus),
+    [cart, stock, menus]
+  );
 
   const handleSendToCashier = async () => {
     if (readOnly) {
@@ -640,6 +654,7 @@ export const ServeurView: React.FC<ServeurViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-4">
                 {visibleMenus.map((item) => {
                   const inCart = cart.find((c) => c.menu_id === item.id);
+                  const rem = estimateRemainingServings(item, stock);
                   return (
                     <button
                       key={item.id}
@@ -696,6 +711,19 @@ export const ServeurView: React.FC<ServeurViewProps> = ({
                         <p className="font-mono text-base sm:text-lg font-extrabold text-[#0E8A55] tabular-nums pt-0.5">
                           {formatFCFA(item.prix)}
                         </p>
+                        {rem !== null && (
+                          <p
+                            className={`text-[11px] font-semibold leading-tight ${
+                              rem === 0
+                                ? 'text-red-700'
+                                : rem <= 3
+                                ? 'text-amber-700'
+                                : 'text-stone-500'
+                            }`}
+                          >
+                            {rem === 0 ? 'Stock insuffisant (0)' : `Reste ~${rem}`}
+                          </p>
+                        )}
                       </div>
                     </button>
                   );
@@ -884,6 +912,22 @@ export const ServeurView: React.FC<ServeurViewProps> = ({
                 {formatFCFA(totalAmount)}
               </span>
             </div>
+
+            {cartStockWarnings.length > 0 && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 space-y-1">
+                <div className="flex items-center gap-1.5 font-bold">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+                  <span>Attention stock insuffisant (non bloquant)</span>
+                </div>
+                <ul className="space-y-0.5 pl-5 list-disc">
+                  {cartStockWarnings.map((w) => (
+                    <li key={w.stockId}>
+                      <span className="font-semibold">{w.nom}</span> : dispo {formatQty(w.available)} {w.unite}, besoin {formatQty(w.needed)} {w.unite}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             <div className="space-y-2">
               <div className="flex items-center gap-2">
