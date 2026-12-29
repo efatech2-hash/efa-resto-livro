@@ -69,6 +69,142 @@ import {
   validateWithSchema,
 } from '../lib/security';
 
+const MAX_PHOTO_DIMENSION = 560;
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('READ_ERROR'));
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('READ_ERROR'));
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadHtmlImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('DECODE_ERROR'));
+    img.src = src;
+  });
+}
+
+function computeScaledDimensions(srcW: number, srcH: number, maxDim = MAX_PHOTO_DIMENSION) {
+  let width = Math.max(1, srcW);
+  let height = Math.max(1, srcH);
+  if (width > maxDim || height > maxDim) {
+    if (width >= height) {
+      height = Math.max(1, Math.round((height * maxDim) / width));
+      width = maxDim;
+    } else {
+      width = Math.max(1, Math.round((width * maxDim) / height));
+      height = maxDim;
+    }
+  }
+  return {width, height};
+}
+
+/**
+ * Pipeline unique Caméra + Galerie (Menu & Stock) :
+ * - Vérifie sécurité, taille (<= 20 Mo brut) et signature binaire (JPG, PNG, WEBP, HEIC/HEIF, AVIF, BMP, GIF)
+ * - Convertit toute image décodable en JPEG compressé <= 560 px
+ * - N'efface jamais le formulaire et retourne un message français explicite en cas d'échec
+ */
+async function processAndCompressPhotoFile(
+  file: File,
+  quality = 0.76
+): Promise<{ok: true; dataUrl: string} | {ok: false; error: string}> {
+  const check = await validateImageUploadFile(file);
+  if (!check.ok) {
+    return {ok: false, error: check.error};
+  }
+
+  const isHeifFamily =
+    check.mime === 'image/heic' || check.mime === 'image/heif' || check.mime === 'image/avif';
+
+  const drawToJpeg = (source: CanvasImageSource, srcW: number, srcH: number): string | null => {
+    const {width, height} = computeScaledDimensions(srcW, srcH);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(source, 0, 0, width, height);
+    const compressed = canvas.toDataURL('image/jpeg', quality);
+    return sanitizeImageUrl(compressed);
+  };
+
+  // 1) createImageBitmap : rapide, gère l'orientation EXIF et les très grandes photos mobiles
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(file);
+      const jpegUrl = drawToJpeg(bitmap, bitmap.width, bitmap.height);
+      if (jpegUrl) return {ok: true, dataUrl: jpegUrl};
+    } catch {
+      // Fallback ci-dessous
+    } finally {
+      try {
+        bitmap?.close();
+      } catch {
+        // Ignorer
+      }
+    }
+  }
+
+  // 2) URL.createObjectURL : évite de dupliquer des photos caméra 10-15 Mo en base64 avant compression
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await loadHtmlImage(objectUrl);
+      const jpegUrl = drawToJpeg(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+      if (jpegUrl) return {ok: true, dataUrl: jpegUrl};
+    } catch {
+      // Fallback ci-dessous
+    } finally {
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // Ignorer
+      }
+    }
+  }
+
+  // 3) Fallback FileReader DataURL (compatibilité anciens WebViews)
+  try {
+    const rawDataUrl = await readFileAsDataUrl(file);
+    const img = await loadHtmlImage(rawDataUrl);
+    const jpegUrl = drawToJpeg(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+    if (jpegUrl) return {ok: true, dataUrl: jpegUrl};
+    const safeRaw = sanitizeImageUrl(rawDataUrl);
+    if (safeRaw) return {ok: true, dataUrl: safeRaw};
+  } catch {
+    // Géré ci-dessous
+  }
+
+  if (isHeifFamily) {
+    return {
+      ok: false,
+      error:
+        'Votre téléphone a pris la photo en format HEIC/HEIF non lisible par ce navigateur. Choisissez une photo JPG/PNG depuis la galerie ou réglez l’appareil photo sur « Compatible / JPG ». Votre formulaire reste intact.',
+    };
+  }
+
+  return {
+    ok: false,
+    error:
+      'Impossible de lire ou convertir cette photo sur cet appareil. Essayez depuis la galerie ou enregistrez sans photo (le formulaire reste intact).',
+  };
+}
+
 interface MenuStockViewProps {
   etab: Etablissement;
   formuleObj: Formule;
@@ -160,8 +296,8 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   const [editingMenu, setEditingMenu] = useState<MenuItem | null>(null);
   const [mNom, setMNom] = useState('');
   const [mCat, setMCat] = useState<'boisson' | 'plat' | 'grillade'>(isBarOnly ? 'boisson' : 'plat');
-  const [mPrix, setMPrix] = useState(1500);
-  const [mCout, setMCout] = useState(700);
+  const [mPrix, setMPrix] = useState('');
+  const [mCout, setMCout] = useState('');
   const [mPhoto, setMPhoto] = useState('');
   const [mRecette, setMRecette] = useState<RecetteIngredient[]>([]);
   const [mPhotoBusy, setMPhotoBusy] = useState(false);
@@ -257,8 +393,8 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setEditingMenu(null);
     setMNom('');
     setMCat(isBarOnly ? 'boisson' : 'plat');
-    setMPrix(1500);
-    setMCout(700);
+    setMPrix('');
+    setMCout('');
     setMPhoto('');
     setMRecette([]);
     setMenuModalError(null);
@@ -274,8 +410,8 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setEditingMenu(menu);
     setMNom(menu.nom);
     setMCat(menu.categorie);
-    setMPrix(menu.prix);
-    setMCout(menu.cout_revient || 0);
+    setMPrix(menu.prix != null ? String(menu.prix) : '');
+    setMCout(menu.cout_revient != null && menu.cout_revient > 0 ? String(menu.cout_revient) : '');
     setMPhoto(menu.photo_url || '');
     setMRecette(Array.isArray(menu.recette) ? menu.recette.map((r) => ({...r})) : []);
     setMenuModalError(null);
@@ -308,67 +444,15 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setMPhotoBusy(true);
     setMenuModalError(null);
     try {
-      const check = await validateImageUploadFile(file);
-      if (!check.ok) {
-        setMenuModalError(check.error);
-        setMPhotoBusy(false);
+      const processed = await processAndCompressPhotoFile(file, 0.76);
+      if (!processed.ok) {
+        setMenuModalError(processed.error);
         return;
       }
-
-      const reader = new FileReader();
-      reader.onerror = () => {
-        setMenuModalError('Impossible de lire cette photo. Vous pouvez enregistrer sans photo ou réessayer.');
-        setMPhotoBusy(false);
-      };
-      reader.onload = () => {
-        const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
-        const safeRaw = sanitizeImageUrl(rawDataUrl);
-        if (!safeRaw) {
-          setMenuModalError('Format image non autorisé.');
-          setMPhotoBusy(false);
-          return;
-        }
-        const img = new Image();
-        img.onerror = () => {
-          setMenuModalError('Impossible de décoder cette image. Essayez une autre photo.');
-          setMPhotoBusy(false);
-        };
-        img.onload = () => {
-          try {
-            const maxDim = 560;
-            let {width, height} = img;
-            if (width > maxDim || height > maxDim) {
-              if (width >= height) {
-                height = Math.round((height * maxDim) / width);
-                width = maxDim;
-              } else {
-                width = Math.round((width * maxDim) / height);
-                height = maxDim;
-              }
-            }
-            const canvas = document.createElement('canvas');
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) {
-              setMPhoto(safeRaw);
-              setMPhotoBusy(false);
-              return;
-            }
-            ctx.drawImage(img, 0, 0, width, height);
-            const compressed = canvas.toDataURL('image/jpeg', 0.76);
-            setMPhoto(sanitizeImageUrl(compressed) || safeRaw);
-          } catch {
-            setMPhoto(safeRaw);
-          } finally {
-            setMPhotoBusy(false);
-          }
-        };
-        img.src = safeRaw;
-      };
-      reader.readAsDataURL(file);
+      setMPhoto(processed.dataUrl);
     } catch {
       setMenuModalError('Erreur lors du traitement de la photo. Vous pouvez enregistrer sans photo.');
+    } finally {
       setMPhotoBusy(false);
     }
   };
@@ -515,8 +599,8 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
           editingMenuId?: string | null;
           mNom?: string;
           mCat?: 'boisson' | 'plat' | 'grillade';
-          mPrix?: number;
-          mCout?: number;
+          mPrix?: string | number;
+          mCout?: string | number;
           mRecette?: RecetteIngredient[];
           photoQuery?: string;
           photoSearchCustom?: boolean;
@@ -526,8 +610,8 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
         setEditingMenu(foundMenu);
         setMNom(d.mNom ?? '');
         setMCat(d.mCat ?? (isBarOnly ? 'boisson' : 'plat'));
-        setMPrix(typeof d.mPrix === 'number' ? d.mPrix : 1500);
-        setMCout(typeof d.mCout === 'number' ? d.mCout : 700);
+        setMPrix(typeof d.mPrix === 'string' ? d.mPrix : typeof d.mPrix === 'number' ? String(d.mPrix) : '');
+        setMCout(typeof d.mCout === 'string' ? d.mCout : typeof d.mCout === 'number' ? String(d.mCout) : '');
         setMRecette(Array.isArray(d.mRecette) ? d.mRecette : []);
         setPhotoQuery(d.photoQuery ?? '');
         setPhotoSearchCustom(Boolean(d.photoSearchCustom));
@@ -585,67 +669,15 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setSPhotoBusy(true);
     setStockModalError(null);
     try {
-      const check = await validateImageUploadFile(file);
-      if (!check.ok) {
-        setStockModalError(check.error);
-        setSPhotoBusy(false);
+      const processed = await processAndCompressPhotoFile(file, 0.72);
+      if (!processed.ok) {
+        setStockModalError(processed.error);
         return;
       }
-
-      const reader = new FileReader();
-      reader.onerror = () => {
-        setStockModalError('Impossible de lire la photo sélectionnée. L’article peut être enregistré sans photo.');
-        setSPhotoBusy(false);
-      };
-      reader.onload = () => {
-        const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
-        const safeRaw = sanitizeImageUrl(rawDataUrl);
-        if (!safeRaw) {
-          setStockModalError('Format image non autorisé.');
-          setSPhotoBusy(false);
-          return;
-        }
-        const img = new Image();
-        img.onerror = () => {
-          setStockModalError('Impossible de décoder cette image. Essayez une autre photo.');
-          setSPhotoBusy(false);
-        };
-        img.onload = () => {
-          try {
-            const maxDim = 560;
-            let {width, height} = img;
-            if (width > maxDim || height > maxDim) {
-              if (width >= height) {
-                height = Math.round((height * maxDim) / width);
-                width = maxDim;
-              } else {
-                width = Math.round((width * maxDim) / height);
-                height = maxDim;
-              }
-            }
-            const canvas = document.createElement('canvas');
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            if (!ctx) {
-              setSPhoto(safeRaw);
-              setSPhotoBusy(false);
-              return;
-            }
-            ctx.drawImage(img, 0, 0, width, height);
-            const compressed = canvas.toDataURL('image/jpeg', 0.72);
-            setSPhoto(sanitizeImageUrl(compressed) || safeRaw);
-          } catch {
-            setSPhoto(safeRaw);
-          } finally {
-            setSPhotoBusy(false);
-          }
-        };
-        img.src = safeRaw;
-      };
-      reader.readAsDataURL(file);
+      setSPhoto(processed.dataUrl);
     } catch {
       setStockModalError('Erreur lors du traitement de la photo. Vous pouvez enregistrer sans photo.');
+    } finally {
       setSPhotoBusy(false);
     }
   };
@@ -777,12 +809,26 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
       }
     }
 
+    const cleanPrixStr = mPrix.trim().replace(/\s+/g, '').replace(',', '.');
+    const parsedPrix = cleanPrixStr === '' ? NaN : Math.round(Number(cleanPrixStr));
+    if (!Number.isFinite(parsedPrix) || parsedPrix <= 0) {
+      setMenuModalError('Le prix de vente est obligatoire et doit être supérieur à 0.');
+      return;
+    }
+
+    const cleanCoutStr = mCout.trim().replace(/\s+/g, '').replace(',', '.');
+    const parsedCout = cleanCoutStr === '' ? 0 : Math.round(Number(cleanCoutStr));
+    if (!Number.isFinite(parsedCout) || parsedCout < 0) {
+      setMenuModalError('Le coût de revient doit être un montant positif ou vide.');
+      return;
+    }
+
     const candidate = {
       etablissement_id: etab.id,
       nom: sanitizeText(mNom, 120),
       categorie: isBarOnly ? ('boisson' as const) : mCat,
-      prix: Math.round(Number(mPrix)),
-      cout_revient: Math.round(Number(mCout)),
+      prix: parsedPrix,
+      cout_revient: parsedCout,
       photo_url: sanitizeImageUrl(mPhoto),
       est_plat_du_jour: editingMenu?.est_plat_du_jour ?? false,
       est_epuise: editingMenu?.est_epuise ?? false,
@@ -814,6 +860,8 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setEditingMenu(null);
     setMenuModalError(null);
     setMNom('');
+    setMPrix('');
+    setMCout('');
     setMPhoto('');
     setMRecette([]);
     setPhotoQuery('');
@@ -1830,24 +1878,29 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-stone-700 mb-1">Prix de vente (F)</label>
+                <label className="block text-xs font-semibold text-stone-700 mb-1">
+                  Prix de vente (F) <span className="text-red-600">*</span>
+                </label>
                 <input
                   type="number"
-                  required
-                  min={0}
+                  inputMode="numeric"
+                  min={1}
+                  placeholder="1500"
                   value={mPrix}
-                  onChange={(e) => setMPrix(Number(e.target.value))}
-                  className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm font-mono min-h-[44px]"
+                  onChange={(e) => setMPrix(e.target.value)}
+                  className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm font-mono min-h-[44px] placeholder:text-stone-400"
                 />
               </div>
               <div>
                 <label className="block text-xs font-semibold text-stone-700 mb-1">Coût revient (F)</label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min={0}
+                  placeholder="700"
                   value={mCout}
-                  onChange={(e) => setMCout(Number(e.target.value))}
-                  className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm font-mono min-h-[44px]"
+                  onChange={(e) => setMCout(e.target.value)}
+                  className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm font-mono min-h-[44px] placeholder:text-stone-400"
                 />
               </div>
             </div>
@@ -1941,7 +1994,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
               <input
                 ref={cameraInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp"
+                accept="image/*"
                 capture="environment"
                 onChange={(e) => void handleLocalPhotoSelect(e)}
                 className="hidden"
@@ -1949,7 +2002,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
               <input
                 ref={galleryInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp"
+                accept="image/*"
                 onChange={(e) => void handleLocalPhotoSelect(e)}
                 className="hidden"
               />
@@ -2417,7 +2470,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                 <input
                   ref={stockCameraInputRef}
                   type="file"
-                  accept="image/jpeg,image/png,image/webp"
+                  accept="image/*"
                   capture="environment"
                   onChange={(e) => void handleStockPhotoSelect(e)}
                   className="hidden"
@@ -2425,7 +2478,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                 <input
                   ref={stockGalleryInputRef}
                   type="file"
-                  accept="image/jpeg,image/png,image/webp"
+                  accept="image/*"
                   onChange={(e) => void handleStockPhotoSelect(e)}
                   className="hidden"
                 />

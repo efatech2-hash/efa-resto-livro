@@ -4279,6 +4279,7 @@ export default function App() {
                   etab={etab}
                   commandes={commandes}
                   paiements={paiements}
+                  menus={menus}
                   chambres={chambres}
                   sejours={sejours}
                   reservations={reservations}

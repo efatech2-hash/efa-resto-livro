@@ -23,6 +23,7 @@ import {
   type Etablissement,
   type Livraison,
   type MenageTask,
+  type MenuItem,
   type Paiement,
   type Reservation,
   type RoleType,
@@ -37,6 +38,7 @@ interface StatistiquesViewProps {
   etab: Etablissement;
   commandes: Commande[];
   paiements: Paiement[];
+  menus?: MenuItem[];
   chambres: Chambre[];
   sejours: Sejour[];
   reservations?: Reservation[];
@@ -77,6 +79,7 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
   etab,
   commandes,
   paiements,
+  menus = [],
   chambres,
   sejours,
   reservations = [],
@@ -366,7 +369,9 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
 
   const maxProductQty = Math.max(1, ...productStats.map((p) => p.qty));
 
-  // Synthèse claire du jour : Dépenses, Achats de marchandises, Caisse nette & Bénéfice
+  // Synthèse claire du jour : Chiffre d'affaires, Marge brute, Bénéfice net, Caisse nette, Dépenses & Achats
+  const menuById = useMemo(() => new Map(menus.map((m) => [m.id, m])), [menus]);
+
   const todayDepenses = useMemo(
     () => depenses.filter((d) => isMovementToday(d.created_at)),
     [depenses]
@@ -385,9 +390,89 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
         .reduce((sum, d) => sum + (Number(d.montant) || 0), 0),
     [todayDepenses]
   );
+
   const encaissementsDuJour = compta.totalJour;
+
+  const dailyMarginStats = useMemo(() => {
+    const paidCommandeIds = new Set<string>();
+    for (const p of paiements) {
+      if (p.mode_paiement.toLowerCase() === 'credit' || p.est_regle === false) continue;
+      if (!isMovementToday(p.created_at)) continue;
+      if (effectiveScope !== 'all') {
+        const hotel = isHotelPaiement(p, cmdById);
+        if (effectiveScope === 'hotel' ? !hotel : hotel) continue;
+      }
+      if (p.commande_id) {
+        paidCommandeIds.add(p.commande_id);
+      }
+    }
+    for (const c of commandes) {
+      if (c.statut_caisse !== 'ENCAISSEE') continue;
+      if (!isMovementToday(c.paid_at || c.created_at)) continue;
+      if (effectiveScope !== 'all') {
+        const isHotelCmd = c.type_service === 'Chambre' || Boolean(c.chambre_id || c.sejour_id);
+        if (effectiveScope === 'hotel' ? !isHotelCmd : isHotelCmd) continue;
+      }
+      paidCommandeIds.add(c.id);
+    }
+
+    let margeBrute = 0;
+    let totalItemsQty = 0;
+    let fallbackMenuCostCount = 0;
+    const missingCostNames = new Set<string>();
+    let missingCostQty = 0;
+
+    for (const cmdId of paidCommandeIds) {
+      const cmd = cmdById.get(cmdId);
+      if (!cmd) continue;
+      for (const it of cmd.items || []) {
+        const qty = Number(it.quantite) || 0;
+        if (qty <= 0) continue;
+        totalItemsQty += qty;
+        const menuRef = it.menu_id ? menuById.get(it.menu_id) : undefined;
+        const rawPrix = Number(it.prix);
+        const salePrice = Number.isFinite(rawPrix) && rawPrix >= 0
+          ? rawPrix
+          : menuRef && Number.isFinite(Number(menuRef.prix))
+          ? Number(menuRef.prix)
+          : 0;
+
+        // Priorité au coût de revient stocké sur la ligne de vente ; sinon repli sur le menu actuel ; jamais inventé.
+        const lineCostNum =
+          it.cout_revient !== null && it.cout_revient !== undefined ? Number(it.cout_revient) : NaN;
+        const menuCostNum =
+          menuRef && menuRef.cout_revient !== null && menuRef.cout_revient !== undefined
+            ? Number(menuRef.cout_revient)
+            : NaN;
+
+        let unitCost = 0;
+        if (Number.isFinite(lineCostNum) && lineCostNum > 0) {
+          unitCost = lineCostNum;
+        } else if (Number.isFinite(menuCostNum) && menuCostNum > 0) {
+          unitCost = menuCostNum;
+          fallbackMenuCostCount += qty;
+        } else {
+          unitCost = 0;
+          missingCostQty += qty;
+          missingCostNames.add(it.nom || menuRef?.nom || 'Article');
+        }
+
+        margeBrute += (salePrice - unitCost) * qty;
+      }
+    }
+
+    return {
+      margeBrute,
+      totalItemsQty,
+      fallbackMenuCostCount,
+      missingCostQty,
+      missingCostNames: Array.from(missingCostNames),
+    };
+  }, [paiements, commandes, cmdById, menuById, effectiveScope]);
+
+  const margeBruteDuJour = dailyMarginStats.margeBrute;
+  const beneficeNetDuJour = margeBruteDuJour - depensesDuJour - achatsDuJour;
   const caisseNetteDuJour = encaissementsDuJour - depensesDuJour - achatsDuJour;
-  const beneficeDuJour = caisseNetteDuJour;
 
   const totalDepensesAllPeriod = useMemo(
     () =>
@@ -455,15 +540,15 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
         </div>
       )}
 
-      {/* Synthèse claire du jour pour le Patron (tout en haut) */}
+      {/* Synthèse claire du jour pour le Patron (4 cases principales + Dépenses & Achats) */}
       <section className="rounded-2xl border border-stone-200 bg-white p-4 sm:p-5 space-y-4 shadow-xs">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="font-display text-lg font-bold text-[#161614]">
-              Résumé du jour · Caisse & Bénéfice
+              Résumé du jour · Bilan & Caisse
             </h2>
-            <p className="text-xs text-stone-500 mt-0.5 font-mono">
-              Caisse nette = encaissements − dépenses − achats de marchandises
+            <p className="text-xs text-stone-500 mt-0.5">
+              Bénéfice calculé à partir des marges réelles (jamais du simple chiffre d’affaires).
             </p>
           </div>
           {canRecordDepense && (
@@ -488,24 +573,55 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
           )}
         </div>
 
+        {/* 4 cases principales en haut du Bilan */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
-            <span className="text-xs font-semibold text-emerald-900 block">Bénéfice du jour</span>
+          <div className="rounded-xl border border-stone-200 bg-[#FAF9F6] p-4">
+            <span className="text-xs font-semibold text-stone-700 block">
+              Chiffre d’affaires du jour
+            </span>
+            <p className="mt-1 font-mono text-2xl font-extrabold text-[#161614] tabular-nums">
+              {formatFCFA(encaissementsDuJour)}
+            </p>
+            <span className="text-[11px] text-stone-500 block mt-1.5 leading-snug">
+              Total payé par les clients sur les ventes encaissées du jour
+            </span>
+          </div>
+
+          <div className="rounded-xl border border-sky-200 bg-sky-50/60 p-4">
+            <span className="text-xs font-semibold text-sky-950 block">
+              Marge brute du jour
+            </span>
             <p
               className={`mt-1 font-mono text-2xl font-extrabold tabular-nums ${
-                beneficeDuJour >= 0 ? 'text-[#0E8A55]' : 'text-red-700'
+                margeBruteDuJour >= 0 ? 'text-sky-900' : 'text-red-700'
               }`}
             >
-              {formatFCFA(beneficeDuJour)}
+              {formatFCFA(margeBruteDuJour)}
             </p>
-            <span className="text-[11px] text-emerald-800/80 block mt-1">
-              Encaissements : {formatFCFA(encaissementsDuJour)}
+            <span className="text-[11px] text-sky-900/80 block mt-1.5 leading-snug">
+              Total des (prix de vente - coût de revient) des articles vendus
+            </span>
+          </div>
+
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
+            <span className="text-xs font-semibold text-emerald-950 block">
+              Bénéfice net du jour
+            </span>
+            <p
+              className={`mt-1 font-mono text-2xl font-extrabold tabular-nums ${
+                beneficeNetDuJour >= 0 ? 'text-[#0E8A55]' : 'text-red-700'
+              }`}
+            >
+              {formatFCFA(beneficeNetDuJour)}
+            </p>
+            <span className="text-[11px] text-emerald-900/80 block mt-1.5 leading-snug">
+              Marge brute - dépenses - achats de marchandises
             </span>
           </div>
 
           <div className="rounded-xl border border-stone-900 bg-[#161614] p-4 text-white">
             <span className="text-xs font-semibold text-stone-300 block">
-              Argent total dans la caisse
+              Caisse nette
             </span>
             <p
               className={`mt-1 font-mono text-2xl font-extrabold tabular-nums ${
@@ -514,43 +630,77 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
             >
               {formatFCFA(caisseNetteDuJour)}
             </p>
-            <span className="text-[11px] text-stone-400 block mt-1 font-mono">
-              Caisse nette du jour
-            </span>
-          </div>
-
-          <div className="rounded-xl border border-red-200 bg-red-50/60 p-4">
-            <span className="text-xs font-semibold text-red-900 block">Dépenses du jour</span>
-            <p className="mt-1 font-mono text-2xl font-extrabold text-red-700 tabular-nums">
-              {depensesDuJour > 0 ? `-${formatFCFA(depensesDuJour)}` : formatFCFA(0)}
-            </p>
-            <span className="text-[11px] text-red-800/80 block mt-1">
-              {todayDepenses.filter((d) => d.type_depense === 'depense').length} dépense(s) · Période : {formatFCFA(totalDepensesAllPeriod)}
-            </span>
-          </div>
-
-          <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4">
-            <span className="text-xs font-semibold text-amber-950 block">Achats de marchandises</span>
-            <p className="mt-1 font-mono text-2xl font-extrabold text-amber-800 tabular-nums">
-              {achatsDuJour > 0 ? `-${formatFCFA(achatsDuJour)}` : formatFCFA(0)}
-            </p>
-            <span className="text-[11px] text-amber-900/80 block mt-1">
-              {todayDepenses.filter((d) => d.type_depense === 'achat_marchandise').length} achat(s) · Période : {formatFCFA(totalAchatsAllPeriod)}
+            <span className="text-[11px] text-stone-400 block mt-1.5 leading-snug">
+              Encaissements - dépenses - achats de marchandises
             </span>
           </div>
         </div>
 
-        {/* Calcul détaillé transparent */}
-        <div className="rounded-xl border border-stone-200 bg-[#FAF9F6] px-4 py-2.5 text-xs text-stone-700 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono">
-          <span>{formatFCFA(encaissementsDuJour)} (encaissements)</span>
-          <span className="text-stone-400">−</span>
-          <span className="text-red-700">{formatFCFA(depensesDuJour)} (dépenses)</span>
-          <span className="text-stone-400">−</span>
-          <span className="text-amber-800">{formatFCFA(achatsDuJour)} (marchandises)</span>
-          <span className="text-stone-400">=</span>
-          <strong className={caisseNetteDuJour >= 0 ? 'text-[#0E8A55]' : 'text-red-700'}>
-            {formatFCFA(caisseNetteDuJour)}
-          </strong>
+        {/* Alerte discrète si des articles vendus n'ont pas de coût de revient renseigné */}
+        {dailyMarginStats.missingCostNames.length > 0 && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2 text-[11px] text-amber-950 leading-relaxed">
+            <strong>Attention :</strong> {dailyMarginStats.missingCostNames.length} article(s) vendu(s) aujourd’hui ({dailyMarginStats.missingCostQty} unité(s)) n’ont pas de coût de revient renseigné — marge comptée égale au prix de vente (coût = 0 F) :{' '}
+            <span className="font-semibold">
+              {dailyMarginStats.missingCostNames.slice(0, 6).join(', ')}
+              {dailyMarginStats.missingCostNames.length > 6 ? '…' : ''}
+            </span>
+            .
+          </div>
+        )}
+
+        {/* Dépenses & Achats de marchandises du jour */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="rounded-xl border border-red-200 bg-red-50/60 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <span className="text-xs font-semibold text-red-900 block">Dépenses du jour</span>
+              <span className="text-[11px] text-red-800/80 block mt-0.5">
+                {todayDepenses.filter((d) => d.type_depense === 'depense').length} dépense(s) · Période : {formatFCFA(totalDepensesAllPeriod)}
+              </span>
+            </div>
+            <p className="font-mono text-xl font-extrabold text-red-700 tabular-nums shrink-0">
+              {depensesDuJour > 0 ? `-${formatFCFA(depensesDuJour)}` : formatFCFA(0)}
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 flex items-center justify-between gap-3">
+            <div>
+              <span className="text-xs font-semibold text-amber-950 block">Achats de marchandises</span>
+              <span className="text-[11px] text-amber-900/80 block mt-0.5">
+                {todayDepenses.filter((d) => d.type_depense === 'achat_marchandise').length} achat(s) · Période : {formatFCFA(totalAchatsAllPeriod)}
+              </span>
+            </div>
+            <p className="font-mono text-xl font-extrabold text-amber-800 tabular-nums shrink-0">
+              {achatsDuJour > 0 ? `-${formatFCFA(achatsDuJour)}` : formatFCFA(0)}
+            </p>
+          </div>
+        </div>
+
+        {/* Calculs détaillés transparents */}
+        <div className="rounded-xl border border-stone-200 bg-[#FAF9F6] px-4 py-2.5 text-xs text-stone-700 space-y-1.5 font-mono">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className="font-sans font-semibold text-stone-600">Bénéfice net :</span>
+            <span className="text-sky-900">{formatFCFA(margeBruteDuJour)} (marge brute)</span>
+            <span className="text-stone-400">−</span>
+            <span className="text-red-700">{formatFCFA(depensesDuJour)} (dépenses)</span>
+            <span className="text-stone-400">−</span>
+            <span className="text-amber-800">{formatFCFA(achatsDuJour)} (marchandises)</span>
+            <span className="text-stone-400">=</span>
+            <strong className={beneficeNetDuJour >= 0 ? 'text-[#0E8A55]' : 'text-red-700'}>
+              {formatFCFA(beneficeNetDuJour)}
+            </strong>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className="font-sans font-semibold text-stone-600">Caisse nette :</span>
+            <span>{formatFCFA(encaissementsDuJour)} (encaissements)</span>
+            <span className="text-stone-400">−</span>
+            <span className="text-red-700">{formatFCFA(depensesDuJour)} (dépenses)</span>
+            <span className="text-stone-400">−</span>
+            <span className="text-amber-800">{formatFCFA(achatsDuJour)} (marchandises)</span>
+            <span className="text-stone-400">=</span>
+            <strong className={caisseNetteDuJour >= 0 ? 'text-[#0E8A55]' : 'text-red-700'}>
+              {formatFCFA(caisseNetteDuJour)}
+            </strong>
+          </div>
         </div>
 
         {/* Historique des dépenses et achats de marchandises du jour */}

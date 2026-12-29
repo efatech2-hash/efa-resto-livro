@@ -80,12 +80,27 @@ export function isSafeExternalUrl(rawUrl?: string | null): boolean {
 
 const BLOCKED_UPLOAD_EXT_RE =
   /\.(exe|dll|bat|cmd|com|msi|scr|vbs|vbe|js|mjs|cjs|jsx|ts|tsx|php|phtml|phar|py|rb|pl|sh|bash|zsh|svg|svgz|html|htm|xhtml|xml|asp|aspx|jsp|jar|apk|ipa)$/i;
-const ALLOWED_IMAGE_MIME_RE = /^image\/(jpeg|jpg|png|webp)$/i;
-const MAX_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MB raw file before compression
+const ALLOWED_IMAGE_MIME_RE =
+  /^image\/(jpeg|jpg|pjpeg|jfif|png|x-png|webp|heic|heif|heic-sequence|heif-sequence|avif|bmp|x-ms-bmp|gif)$/i;
+const GENERIC_BINARY_MIME_RE = /^application\/octet-stream$/i;
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 Mo brut avant compression JPEG côté client
+
+export type AcceptedImageMime =
+  | 'image/jpeg'
+  | 'image/png'
+  | 'image/webp'
+  | 'image/heic'
+  | 'image/heif'
+  | 'image/avif'
+  | 'image/bmp'
+  | 'image/gif';
+
+const HEIC_BRANDS = new Set(['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1']);
+const AVIF_BRANDS = new Set(['avif', 'avis']);
 
 export async function validateImageUploadFile(
   file: File
-): Promise<{ok: true; mime: 'image/jpeg' | 'image/png' | 'image/webp'} | {ok: false; error: string}> {
+): Promise<{ok: true; mime: AcceptedImageMime} | {ok: false; error: string}> {
   if (!file) {
     return {ok: false, error: 'Aucun fichier sélectionné.'};
   }
@@ -96,15 +111,27 @@ export async function validateImageUploadFile(
   }
 
   if (file.size <= 0) {
-    return {ok: false, error: 'Fichier vide ou invalide.'};
+    return {ok: false, error: 'Fichier vide ou invalide. Veuillez reprendre la photo.'};
   }
 
   if (file.size > MAX_UPLOAD_BYTES) {
-    return {ok: false, error: 'Image trop volumineuse (maximum 8 Mo autorisé).'};
+    const sizeMo = (file.size / (1024 * 1024)).toFixed(1);
+    return {
+      ok: false,
+      error: `Photo trop volumineuse (${sizeMo} Mo — maximum 20 Mo avant compression). Réduisez la résolution ou réessayez.`,
+    };
   }
 
-  if (file.type && !ALLOWED_IMAGE_MIME_RE.test(file.type)) {
-    return {ok: false, error: 'Format non supporté : utilisez uniquement JPG, PNG ou WEBP.'};
+  const rawType = (file.type || '').trim();
+  if (
+    rawType &&
+    !ALLOWED_IMAGE_MIME_RE.test(rawType) &&
+    !GENERIC_BINARY_MIME_RE.test(rawType)
+  ) {
+    return {
+      ok: false,
+      error: `Format de fichier non pris en charge (${rawType}). Utilisez une photo JPG, PNG, WEBP ou HEIC.`,
+    };
   }
 
   try {
@@ -114,7 +141,7 @@ export async function validateImageUploadFile(
       return {ok: false, error: 'Fichier image corrompu ou incomplet.'};
     }
 
-    // Block Windows PE (.exe/.dll "MZ"), ELF binary, shell script "#!", XML/SVG/HTML tags
+    // Bloquer exécutables PE (.exe/.dll "MZ"), binaires ELF, scripts "#!", XML/SVG/HTML/PHP
     const asciiPrefix = String.fromCharCode(...bytes.slice(0, 16)).toLowerCase();
     if (
       (bytes[0] === 0x4d && bytes[1] === 0x5a) || // MZ executable
@@ -130,12 +157,13 @@ export async function validateImageUploadFile(
       return {ok: false, error: 'Contenu dangereux détecté : import refusé.'};
     }
 
-    // Check JPEG magic bytes: FF D8 FF
-    const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-    if (isJpeg) return {ok: true, mime: 'image/jpeg'};
+    // JPEG magic bytes: FF D8 FF
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+      return {ok: true, mime: 'image/jpeg'};
+    }
 
-    // Check PNG magic bytes: 89 50 4E 47 0D 0A 1A 0A
-    const isPng =
+    // PNG magic bytes: 89 50 4E 47 0D 0A 1A 0A
+    if (
       bytes.length >= 8 &&
       bytes[0] === 0x89 &&
       bytes[1] === 0x50 &&
@@ -144,11 +172,13 @@ export async function validateImageUploadFile(
       bytes[4] === 0x0d &&
       bytes[5] === 0x0a &&
       bytes[6] === 0x1a &&
-      bytes[7] === 0x0a;
-    if (isPng) return {ok: true, mime: 'image/png'};
+      bytes[7] === 0x0a
+    ) {
+      return {ok: true, mime: 'image/png'};
+    }
 
-    // Check WEBP magic bytes: RIFF....WEBP
-    const isWebp =
+    // WEBP magic bytes: RIFF....WEBP
+    if (
       bytes.length >= 12 &&
       bytes[0] === 0x52 &&
       bytes[1] === 0x49 &&
@@ -157,15 +187,70 @@ export async function validateImageUploadFile(
       bytes[8] === 0x57 &&
       bytes[9] === 0x45 &&
       bytes[10] === 0x42 &&
-      bytes[11] === 0x50;
-    if (isWebp) return {ok: true, mime: 'image/webp'};
+      bytes[11] === 0x50
+    ) {
+      return {ok: true, mime: 'image/webp'};
+    }
+
+    // ISO BMFF (HEIC / HEIF / AVIF caméra mobile) : "ftyp" aux octets 4..7 + brand aux octets 8..11
+    if (
+      bytes.length >= 12 &&
+      bytes[4] === 0x66 && // f
+      bytes[5] === 0x74 && // t
+      bytes[6] === 0x79 && // y
+      bytes[7] === 0x70 // p
+    ) {
+      const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]).toLowerCase();
+      if (HEIC_BRANDS.has(brand)) {
+        return {
+          ok: true,
+          mime: brand === 'mif1' || brand === 'msf1' ? 'image/heif' : 'image/heic',
+        };
+      }
+      if (AVIF_BRANDS.has(brand)) {
+        return {ok: true, mime: 'image/avif'};
+      }
+      // Certains fichiers HEIF mobiles listent le brand compatible plus loin dans la boîte ftyp
+      if (bytes.length >= 16) {
+        const compatAscii = String.fromCharCode(...bytes.slice(12, Math.min(bytes.length, 32))).toLowerCase();
+        for (const b of HEIC_BRANDS) {
+          if (compatAscii.includes(b)) {
+            return {ok: true, mime: b === 'mif1' || b === 'msf1' ? 'image/heif' : 'image/heic'};
+          }
+        }
+        for (const b of AVIF_BRANDS) {
+          if (compatAscii.includes(b)) {
+            return {ok: true, mime: 'image/avif'};
+          }
+        }
+      }
+    }
+
+    // GIF87a / GIF89a
+    if (
+      bytes.length >= 6 &&
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+      bytes[5] === 0x61
+    ) {
+      return {ok: true, mime: 'image/gif'};
+    }
+
+    // BMP: BM
+    if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
+      return {ok: true, mime: 'image/bmp'};
+    }
 
     return {
       ok: false,
-      error: 'Signature binaire invalide : seules les vraies images JPG, PNG ou WEBP sont acceptées.',
+      error:
+        'Ce fichier ne semble pas être une photo valide (JPG, PNG, WEBP, HEIC/HEIF). Vérifiez le format ou essayez depuis la galerie.',
     };
   } catch {
-    return {ok: false, error: 'Impossible de vérifier la signature du fichier.'};
+    return {ok: false, error: 'Impossible de lire cette photo sur votre appareil. Réessayez.'};
   }
 }
 
