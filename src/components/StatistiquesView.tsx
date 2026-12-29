@@ -1,5 +1,16 @@
-import React, {useMemo, useState} from 'react';
-import {BarChart3, BedDouble, Download, FileText, History, TrendingUp, Wallet} from 'lucide-react';
+import React, {useMemo, useRef, useState} from 'react';
+import {
+  BarChart3,
+  BedDouble,
+  Download,
+  FileText,
+  History,
+  MinusCircle,
+  ShoppingBasket,
+  TrendingUp,
+  Wallet,
+  X,
+} from 'lucide-react';
 import {
   formatDateTime,
   formatFCFA,
@@ -7,6 +18,8 @@ import {
   type Chambre,
   type ClientWhatsApp,
   type Commande,
+  type Depense,
+  type DepenseType,
   type Etablissement,
   type Livraison,
   type MenageTask,
@@ -16,6 +29,7 @@ import {
   type Sejour,
 } from '../types/efa';
 import {computeComptaSummary, downloadFiscalBonsPdf, isHotelPaiement, type ComptaScope} from '../utils/ticketPdf';
+import {isMovementToday} from '../utils/stockUtils';
 import {useI18n} from '../i18n/I18nContext';
 import {WhatsAppClientsPanel} from './WhatsAppClientsPanel';
 
@@ -29,7 +43,15 @@ interface StatistiquesViewProps {
   livraisons?: Livraison[];
   menageTasks?: MenageTask[];
   clientsWhatsApp?: ClientWhatsApp[];
+  depenses?: Depense[];
   operatorRole?: RoleType;
+  readOnly?: boolean;
+  onCreateDepense?: (params: {
+    type_depense: DepenseType;
+    montant: number;
+    motif?: string | null;
+    client_request_id: string;
+  }) => Promise<{ok: boolean; duplicate?: boolean; error?: string}>;
   onUpsertClientWhatsApp?: (params: {
     nom?: string | null;
     numero: string;
@@ -38,6 +60,17 @@ interface StatistiquesViewProps {
     dernierMontant?: number | null;
   }) => Promise<{ok: boolean; error?: string}>;
   onDeleteClientWhatsApp?: (id: string) => Promise<{ok: boolean; error?: string}>;
+}
+
+function generateRequestUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
 }
 
 export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
@@ -50,6 +83,10 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
   livraisons = [],
   menageTasks = [],
   clientsWhatsApp = [],
+  depenses = [],
+  operatorRole,
+  readOnly = false,
+  onCreateDepense,
   onUpsertClientWhatsApp,
   onDeleteClientWhatsApp,
 }) => {
@@ -58,6 +95,80 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
   const [comptaScope, setComptaScope] = useState<ComptaScope>('all');
   const [historyFilter, setHistoryFilter] = useState<'commandes' | 'paiements' | 'livraisons' | 'hotel'>('commandes');
   const isPremium = etab.formule === 'premium';
+  const canRecordDepense =
+    !readOnly &&
+    Boolean(onCreateDepense) &&
+    (operatorRole === 'patron' || operatorRole === 'gerant');
+
+  // Modal Dépense / Achat de marchandises (anti double soumission)
+  const [depenseModalType, setDepenseModalType] = useState<DepenseType | null>(null);
+  const [depenseMontant, setDepenseMontant] = useState('');
+  const [depenseMotif, setDepenseMotif] = useState('');
+  const [depenseRequestId, setDepenseRequestId] = useState('');
+  const [depenseSubmitting, setDepenseSubmitting] = useState(false);
+  const [depenseFeedback, setDepenseFeedback] = useState<{ok: boolean; text: string} | null>(null);
+  const [depenseError, setDepenseError] = useState<string | null>(null);
+  const depenseInFlightRef = useRef(false);
+
+  const openDepenseModal = (type: DepenseType) => {
+    setDepenseModalType(type);
+    setDepenseMontant('');
+    setDepenseMotif('');
+    setDepenseError(null);
+    setDepenseRequestId(generateRequestUuid());
+  };
+
+  const closeDepenseModal = () => {
+    if (depenseInFlightRef.current) return;
+    setDepenseModalType(null);
+    setDepenseError(null);
+  };
+
+  const handleSubmitDepense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!depenseModalType || !onCreateDepense || depenseInFlightRef.current) return;
+    const montantInt = Math.round(Number(depenseMontant.replace(/\s+/g, '').replace(',', '.')));
+    if (!Number.isFinite(montantInt) || montantInt <= 0) {
+      setDepenseError('Veuillez saisir un montant valide supérieur à 0.');
+      return;
+    }
+    const cleanMotif = depenseMotif.trim();
+    if (depenseModalType === 'depense' && !cleanMotif) {
+      setDepenseError('Le motif est obligatoire pour une dépense.');
+      return;
+    }
+
+    depenseInFlightRef.current = true;
+    setDepenseSubmitting(true);
+    setDepenseError(null);
+    try {
+      const reqId = depenseRequestId || generateRequestUuid();
+      const res = await onCreateDepense({
+        type_depense: depenseModalType,
+        montant: montantInt,
+        motif: cleanMotif || null,
+        client_request_id: reqId,
+      });
+      if (!res.ok) {
+        setDepenseError(res.error || 'Impossible d’enregistrer cette opération.');
+        return;
+      }
+      setDepenseModalType(null);
+      setDepenseMontant('');
+      setDepenseMotif('');
+      setDepenseFeedback({
+        ok: true,
+        text: res.duplicate
+          ? 'Cette opération était déjà enregistrée (aucune double soustraction).'
+          : depenseModalType === 'achat_marchandise'
+          ? `Achat de marchandises de ${formatFCFA(montantInt)} enregistré et déduit de la caisse.`
+          : `Dépense de ${formatFCFA(montantInt)} enregistrée et déduite de la caisse.`,
+      });
+    } finally {
+      depenseInFlightRef.current = false;
+      setDepenseSubmitting(false);
+    }
+  };
 
   const cutoffMs = useMemo(() => {
     const now = new Date();
@@ -255,6 +366,44 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
 
   const maxProductQty = Math.max(1, ...productStats.map((p) => p.qty));
 
+  // Synthèse claire du jour : Dépenses, Achats de marchandises, Caisse nette & Bénéfice
+  const todayDepenses = useMemo(
+    () => depenses.filter((d) => isMovementToday(d.created_at)),
+    [depenses]
+  );
+  const depensesDuJour = useMemo(
+    () =>
+      todayDepenses
+        .filter((d) => d.type_depense === 'depense')
+        .reduce((sum, d) => sum + (Number(d.montant) || 0), 0),
+    [todayDepenses]
+  );
+  const achatsDuJour = useMemo(
+    () =>
+      todayDepenses
+        .filter((d) => d.type_depense === 'achat_marchandise')
+        .reduce((sum, d) => sum + (Number(d.montant) || 0), 0),
+    [todayDepenses]
+  );
+  const encaissementsDuJour = compta.totalJour;
+  const caisseNetteDuJour = encaissementsDuJour - depensesDuJour - achatsDuJour;
+  const beneficeDuJour = caisseNetteDuJour;
+
+  const totalDepensesAllPeriod = useMemo(
+    () =>
+      depenses
+        .filter((d) => new Date(d.created_at).getTime() >= cutoffMs && d.type_depense === 'depense')
+        .reduce((sum, d) => sum + (Number(d.montant) || 0), 0),
+    [depenses, cutoffMs]
+  );
+  const totalAchatsAllPeriod = useMemo(
+    () =>
+      depenses
+        .filter((d) => new Date(d.created_at).getTime() >= cutoffMs && d.type_depense === 'achat_marchandise')
+        .reduce((sum, d) => sum + (Number(d.montant) || 0), 0),
+    [depenses, cutoffMs]
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -286,6 +435,177 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
           ))}
         </div>
       </div>
+
+      {depenseFeedback && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs font-semibold flex items-center justify-between gap-2 ${
+            depenseFeedback.ok
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              : 'border-red-200 bg-red-50 text-red-900'
+          }`}
+        >
+          <span>{depenseFeedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setDepenseFeedback(null)}
+            className="underline shrink-0"
+          >
+            {t('close')}
+          </button>
+        </div>
+      )}
+
+      {/* Synthèse claire du jour pour le Patron (tout en haut) */}
+      <section className="rounded-2xl border border-stone-200 bg-white p-4 sm:p-5 space-y-4 shadow-xs">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display text-lg font-bold text-[#161614]">
+              Résumé du jour · Caisse & Bénéfice
+            </h2>
+            <p className="text-xs text-stone-500 mt-0.5 font-mono">
+              Caisse nette = encaissements − dépenses − achats de marchandises
+            </p>
+          </div>
+          {canRecordDepense && (
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              <button
+                type="button"
+                onClick={() => openDepenseModal('depense')}
+                className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-xl border border-red-300 bg-red-50 px-3.5 py-2.5 text-xs font-bold text-red-900 hover:bg-red-100 transition-colors min-h-[46px]"
+              >
+                <MinusCircle className="w-4 h-4 shrink-0" />
+                Enregistrer une dépense
+              </button>
+              <button
+                type="button"
+                onClick={() => openDepenseModal('achat_marchandise')}
+                className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs font-bold text-amber-950 hover:bg-amber-100 transition-colors min-h-[46px]"
+              >
+                <ShoppingBasket className="w-4 h-4 shrink-0" />
+                Achat de marchandises
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4">
+            <span className="text-xs font-semibold text-emerald-900 block">Bénéfice du jour</span>
+            <p
+              className={`mt-1 font-mono text-2xl font-extrabold tabular-nums ${
+                beneficeDuJour >= 0 ? 'text-[#0E8A55]' : 'text-red-700'
+              }`}
+            >
+              {formatFCFA(beneficeDuJour)}
+            </p>
+            <span className="text-[11px] text-emerald-800/80 block mt-1">
+              Encaissements : {formatFCFA(encaissementsDuJour)}
+            </span>
+          </div>
+
+          <div className="rounded-xl border border-stone-900 bg-[#161614] p-4 text-white">
+            <span className="text-xs font-semibold text-stone-300 block">
+              Argent total dans la caisse
+            </span>
+            <p
+              className={`mt-1 font-mono text-2xl font-extrabold tabular-nums ${
+                caisseNetteDuJour >= 0 ? 'text-emerald-400' : 'text-red-400'
+              }`}
+            >
+              {formatFCFA(caisseNetteDuJour)}
+            </p>
+            <span className="text-[11px] text-stone-400 block mt-1 font-mono">
+              Caisse nette du jour
+            </span>
+          </div>
+
+          <div className="rounded-xl border border-red-200 bg-red-50/60 p-4">
+            <span className="text-xs font-semibold text-red-900 block">Dépenses du jour</span>
+            <p className="mt-1 font-mono text-2xl font-extrabold text-red-700 tabular-nums">
+              {depensesDuJour > 0 ? `-${formatFCFA(depensesDuJour)}` : formatFCFA(0)}
+            </p>
+            <span className="text-[11px] text-red-800/80 block mt-1">
+              {todayDepenses.filter((d) => d.type_depense === 'depense').length} dépense(s) · Période : {formatFCFA(totalDepensesAllPeriod)}
+            </span>
+          </div>
+
+          <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4">
+            <span className="text-xs font-semibold text-amber-950 block">Achats de marchandises</span>
+            <p className="mt-1 font-mono text-2xl font-extrabold text-amber-800 tabular-nums">
+              {achatsDuJour > 0 ? `-${formatFCFA(achatsDuJour)}` : formatFCFA(0)}
+            </p>
+            <span className="text-[11px] text-amber-900/80 block mt-1">
+              {todayDepenses.filter((d) => d.type_depense === 'achat_marchandise').length} achat(s) · Période : {formatFCFA(totalAchatsAllPeriod)}
+            </span>
+          </div>
+        </div>
+
+        {/* Calcul détaillé transparent */}
+        <div className="rounded-xl border border-stone-200 bg-[#FAF9F6] px-4 py-2.5 text-xs text-stone-700 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono">
+          <span>{formatFCFA(encaissementsDuJour)} (encaissements)</span>
+          <span className="text-stone-400">−</span>
+          <span className="text-red-700">{formatFCFA(depensesDuJour)} (dépenses)</span>
+          <span className="text-stone-400">−</span>
+          <span className="text-amber-800">{formatFCFA(achatsDuJour)} (marchandises)</span>
+          <span className="text-stone-400">=</span>
+          <strong className={caisseNetteDuJour >= 0 ? 'text-[#0E8A55]' : 'text-red-700'}>
+            {formatFCFA(caisseNetteDuJour)}
+          </strong>
+        </div>
+
+        {/* Historique des dépenses et achats de marchandises du jour */}
+        <div className="border-t border-stone-100 pt-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold text-stone-700">
+              Dépenses & achats de marchandises du jour ({todayDepenses.length})
+            </h3>
+          </div>
+          {todayDepenses.length === 0 ? (
+            <p className="text-xs text-stone-500 py-2">
+              Aucune dépense ni aucun achat de marchandises enregistré aujourd’hui.
+            </p>
+          ) : (
+            <div className="divide-y divide-stone-100 rounded-xl border border-stone-200 overflow-hidden max-h-60 overflow-y-auto">
+              {todayDepenses.map((d) => {
+                const isAchat = d.type_depense === 'achat_marchandise';
+                return (
+                  <div
+                    key={d.id}
+                    className="px-3.5 py-2.5 bg-white flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`font-bold ${
+                            isAchat ? 'text-amber-900' : 'text-red-800'
+                          }`}
+                        >
+                          {isAchat ? 'Achat marchandises' : 'Dépense'}
+                        </span>
+                        <span className="text-stone-400">·</span>
+                        <span className="text-stone-700 truncate">
+                          {d.motif || (isAchat ? 'Achats marché' : '—')}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-stone-400 font-mono mt-0.5">
+                        {formatDateTime(d.created_at)}
+                        {d.cree_par ? ` · ${d.cree_par}` : ''}
+                      </p>
+                    </div>
+                    <span
+                      className={`font-mono font-extrabold tabular-nums shrink-0 ${
+                        isAchat ? 'text-amber-800' : 'text-red-700'
+                      }`}
+                    >
+                      -{formatFCFA(d.montant)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Section Compta (Bilan / Caisse) */}
       <section className="rounded-2xl border border-stone-200 bg-white p-5 space-y-5">
@@ -861,6 +1181,110 @@ export const StatistiquesView: React.FC<StatistiquesViewProps> = ({
         onUpsertClientWhatsApp={onUpsertClientWhatsApp}
         onDeleteClientWhatsApp={onDeleteClientWhatsApp}
       />
+
+      {/* Modal Dépense / Achat de marchandises */}
+      {depenseModalType && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <form
+            onSubmit={(e) => void handleSubmitDepense(e)}
+            className="w-full max-w-sm rounded-2xl border border-stone-200 bg-white p-5 sm:p-6 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-lg font-bold text-[#161614]">
+                {depenseModalType === 'achat_marchandise'
+                  ? 'Achat de marchandises'
+                  : 'Enregistrer une dépense'}
+              </h3>
+              <button
+                type="button"
+                disabled={depenseSubmitting}
+                onClick={closeDepenseModal}
+                className="p-1.5 rounded-lg hover:bg-stone-100 disabled:opacity-40"
+              >
+                <X className="w-5 h-5 text-stone-400" />
+              </button>
+            </div>
+
+            <p className="text-xs text-stone-500">
+              {depenseModalType === 'achat_marchandise'
+                ? 'Somme prise dans la caisse pour acheter des ingrédients au marché. Sera déduite de la caisse nette.'
+                : 'Sortie d’argent de la caisse (facture, transport, gaz, etc.). Sera déduite de la caisse nette.'}
+            </p>
+
+            {depenseError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800">
+                {depenseError}
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold text-stone-700 mb-1">
+                Montant (FCFA) *
+              </label>
+              <input
+                type="number"
+                required
+                min={1}
+                step={1}
+                autoFocus
+                disabled={depenseSubmitting}
+                value={depenseMontant}
+                onChange={(e) => setDepenseMontant(e.target.value)}
+                placeholder="Ex : 15000"
+                className="w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm font-mono min-h-[46px]"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-stone-700 mb-1">
+                {depenseModalType === 'achat_marchandise'
+                  ? 'Motif / Détail (facultatif)'
+                  : 'Motif *'}
+              </label>
+              <input
+                type="text"
+                required={depenseModalType === 'depense'}
+                maxLength={300}
+                disabled={depenseSubmitting}
+                value={depenseMotif}
+                onChange={(e) => setDepenseMotif(e.target.value)}
+                placeholder={
+                  depenseModalType === 'achat_marchandise'
+                    ? 'Ex : Tomates, oignons, charbon...'
+                    : 'Ex : Recharge gaz, transport, électricité...'
+                }
+                className="w-full rounded-xl border border-stone-300 px-3 py-2.5 text-sm min-h-[46px]"
+              />
+            </div>
+
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={depenseSubmitting}
+                onClick={closeDepenseModal}
+                className="rounded-xl border border-stone-300 px-4 py-2.5 text-xs font-semibold text-stone-700 min-h-[46px] disabled:opacity-40"
+              >
+                Annuler
+              </button>
+              <button
+                type="submit"
+                disabled={depenseSubmitting}
+                className={`flex-1 rounded-xl py-2.5 px-4 text-sm font-bold text-white min-h-[46px] disabled:opacity-50 ${
+                  depenseModalType === 'achat_marchandise'
+                    ? 'bg-amber-700 hover:bg-amber-800'
+                    : 'bg-red-700 hover:bg-red-800'
+                }`}
+              >
+                {depenseSubmitting
+                  ? 'Enregistrement...'
+                  : depenseModalType === 'achat_marchandise'
+                  ? 'Valider l’achat'
+                  : 'Valider la dépense'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 };

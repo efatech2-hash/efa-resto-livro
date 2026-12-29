@@ -170,6 +170,23 @@ export interface RecetteIngredient {
   nom: string;
   quantite: number;
   unite?: string;
+  /** Quantité totale du stock destinée à ce plat (facultatif pour rétrocompatibilité des anciens plats). */
+  quantite_destinee?: number | null;
+  /** Quantité restante encore réservée à ce plat (déduite à chaque vente encaissée). */
+  quantite_destinee_restante?: number | null;
+}
+
+export type DepenseType = 'depense' | 'achat_marchandise';
+
+export interface Depense {
+  id: string;
+  etablissement_id: string;
+  type_depense: DepenseType;
+  montant: number;
+  motif: string | null;
+  cree_par: string | null;
+  client_request_id: string | null;
+  created_at: string;
 }
 
 export interface MenuItem {

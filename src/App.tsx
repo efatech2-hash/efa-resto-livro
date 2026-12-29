@@ -88,6 +88,7 @@ import {
   clearAllSensitiveClientStorage,
   CreateCommandeSchema,
   DeliveryOrderSchema,
+  DepenseSchema,
   EmployeCreateSchema,
   isValidPaymentMode,
   MenuSchema,
@@ -114,6 +115,8 @@ import {
   type ClientWhatsApp,
   type Commande,
   type CommandeItem,
+  type Depense,
+  type DepenseType,
   type Employe,
   type Etablissement,
   type Formule,
@@ -159,6 +162,19 @@ interface CachedWorkspace {
   clientsWhatsApp?: ClientWhatsApp[];
   reservationsTables?: ReservationTable[];
   stockMouvements?: StockMouvement[];
+  depenses?: Depense[];
+}
+
+function hasPendingMenuStockDraft(etabId?: string | null): boolean {
+  if (!etabId || typeof window === 'undefined') return false;
+  try {
+    return (
+      window.sessionStorage.getItem(`efa_menu_draft_v1_${etabId}`) !== null ||
+      window.sessionStorage.getItem(`efa_stock_draft_v1_${etabId}`) !== null
+    );
+  } catch {
+    return false;
+  }
 }
 
 interface EmployeeSession {
@@ -311,6 +327,7 @@ export default function App() {
   const [clientsWhatsApp, setClientsWhatsApp] = useState<ClientWhatsApp[]>([]);
   const [reservationsTables, setReservationsTables] = useState<ReservationTable[]>([]);
   const [stockMouvements, setStockMouvements] = useState<StockMouvement[]>([]);
+  const [depenses, setDepenses] = useState<Depense[]>([]);
 
   // Active operator (can switch on shared POS via PIN)
   const [activeOperator, setActiveOperator] = useState<{
@@ -333,6 +350,7 @@ export default function App() {
   const [appNowMs, setAppNowMs] = useState<number>(() => Date.now());
   const broadcastChannelRef = useRef<RealtimeChannel | null>(null);
   const loadedEtabIdRef = useRef<string | null>(null);
+  const lastInitIdentityRef = useRef<string | null>(null);
 
   useEffect(() => {
     const id = window.setInterval(() => setAppNowMs(Date.now()), 15000);
@@ -365,6 +383,7 @@ export default function App() {
     setActiveOperator(null);
     setEtab(null);
     loadedEtabIdRef.current = null;
+    lastInitIdentityRef.current = null;
     try {
       localStorage.removeItem(EMPLOYEE_SESSION_KEY);
     } catch {
@@ -409,11 +428,29 @@ export default function App() {
     });
     const {
       data: {subscription},
-    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      if (mounted) {
-        setSession(nextSession);
-        setAuthLoading(false);
-      }
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!mounted) return;
+      // Évite de réinitialiser l'onglet actif ou fermer les modales photo au retour caméra mobile
+      setSession((prev) => {
+        if (
+          event === 'TOKEN_REFRESHED' &&
+          prev?.user?.id &&
+          nextSession?.user?.id &&
+          prev.user.id === nextSession.user.id
+        ) {
+          return prev.access_token === nextSession.access_token ? prev : nextSession;
+        }
+        if (
+          prev?.user?.id &&
+          nextSession?.user?.id &&
+          prev.user.id === nextSession.user.id &&
+          prev.access_token === nextSession.access_token
+        ) {
+          return prev;
+        }
+        return nextSession;
+      });
+      setAuthLoading(false);
     });
     return () => {
       mounted = false;
@@ -438,6 +475,7 @@ export default function App() {
     setClientsWhatsApp(snap.clientsWhatsApp || []);
     setReservationsTables(snap.reservationsTables || []);
     setStockMouvements(snap.stockMouvements || []);
+    setDepenses(snap.depenses || []);
     if (save) {
       saveCachedWorkspace<CachedWorkspace>(etabId, snap);
     }
@@ -510,6 +548,7 @@ export default function App() {
             clients_whatsapp?: ClientWhatsApp[];
             reservations_tables?: ReservationTable[];
             stock_mouvements?: StockMouvement[];
+            depenses?: Depense[];
           };
           if (raw?.etab?.id) {
             applyWorkspaceSnapshot(etabId, {
@@ -528,6 +567,7 @@ export default function App() {
               clientsWhatsApp: raw.clients_whatsapp || [],
               reservationsTables: raw.reservations_tables || [],
               stockMouvements: raw.stock_mouvements || [],
+              depenses: raw.depenses || [],
             });
             return {ok: true};
           } else if (!cached?.etab?.id) {
@@ -560,6 +600,7 @@ export default function App() {
           clientsRes,
           resTablesRes,
           stockMouvRes,
+          depensesRes,
         ] = await Promise.all([
           supabase.from('etablissements').select('*').eq('id', etabId).single(),
           supabase.from('employes').select('*').eq('etablissement_id', etabId).order('created_at'),
@@ -626,6 +667,12 @@ export default function App() {
             .eq('etablissement_id', etabId)
             .order('created_at', {ascending: false})
             .limit(200),
+          supabase
+            .from('depenses')
+            .select('*')
+            .eq('etablissement_id', etabId)
+            .order('created_at', {ascending: false})
+            .limit(500),
         ]);
 
         if (etabRes.error) {
@@ -650,6 +697,7 @@ export default function App() {
             clientsWhatsApp: clientsRes.error ? [] : ((clientsRes.data || []) as ClientWhatsApp[]),
             reservationsTables: resTablesRes.error ? [] : ((resTablesRes.data || []) as ReservationTable[]),
             stockMouvements: stockMouvRes.error ? [] : ((stockMouvRes.data || []) as StockMouvement[]),
+            depenses: depensesRes.error ? [] : ((depensesRes.data || []) as Depense[]),
           });
           return {ok: true};
         }
@@ -688,9 +736,16 @@ export default function App() {
           role: employeeSession.role,
           sexe: employeeSession.sexe || localSexe || 'homme',
         });
-        setActiveTab(getDefaultTabForRole(employeeSession.role));
+        const empIdentityKey = `emp:${employeeSession.etabId}:${employeeSession.employeId}`;
+        if (lastInitIdentityRef.current !== empIdentityKey) {
+          lastInitIdentityRef.current = empIdentityKey;
+          const canRestoreAdminDraft =
+            employeeSession.role === 'gerant' && hasPendingMenuStockDraft(employeeSession.etabId);
+          setActiveTab(canRestoreAdminDraft ? 'admin' : getDefaultTabForRole(employeeSession.role));
+        }
         await loadWorkspace(employeeSession.etabId);
       } else {
+        lastInitIdentityRef.current = null;
         setEtab(null);
       }
       return;
@@ -760,7 +815,14 @@ export default function App() {
           sexe: typedProf.sexe || 'homme',
         }
       );
-      setActiveTab(getDefaultTabForRole(typedProf.role));
+      const authIdentityKey = `auth:${authUser.id}:${typedProf.etablissement_id || ''}`;
+      if (lastInitIdentityRef.current !== authIdentityKey) {
+        lastInitIdentityRef.current = authIdentityKey;
+        const canRestoreAdminDraft =
+          (typedProf.role === 'patron' || typedProf.role === 'gerant') &&
+          hasPendingMenuStockDraft(typedProf.etablissement_id);
+        setActiveTab(canRestoreAdminDraft ? 'admin' : getDefaultTabForRole(typedProf.role));
+      }
       if (typedProf.etablissement_id) {
         await loadWorkspace(typedProf.etablissement_id);
       }
@@ -923,6 +985,13 @@ export default function App() {
       .on(
         'postgres_changes',
         {event: '*', schema: 'public', table: 'stock_mouvements', filter: `etablissement_id=eq.${etabId}`},
+        () => {
+          void loadWorkspace(etabId);
+        }
+      )
+      .on(
+        'postgres_changes',
+        {event: '*', schema: 'public', table: 'depenses', filter: `etablissement_id=eq.${etabId}`},
         () => {
           void loadWorkspace(etabId);
         }
@@ -2649,6 +2718,56 @@ export default function App() {
     return {ok: true};
   };
 
+  const handleCreateDepense = async (params: {
+    type_depense: DepenseType;
+    montant: number;
+    motif?: string | null;
+    client_request_id: string;
+  }): Promise<{ok: boolean; duplicate?: boolean; error?: string}> => {
+    if (!etab?.id) return {ok: false, error: 'Établissement non chargé.'};
+    if (operatorRole !== 'patron' && operatorRole !== 'gerant') {
+      return {ok: false, error: 'Action réservée au Patron ou au Gérant.'};
+    }
+    const valid = validateWithSchema(DepenseSchema, {
+      etablissement_id: etab.id,
+      type_depense: params.type_depense,
+      montant: Math.round(Number(params.montant)),
+      motif: params.motif ? sanitizeText(params.motif, 300) : null,
+      cree_par: sanitizeText(operatorName, 120),
+      client_request_id: params.client_request_id,
+    });
+    if (!valid.ok) return {ok: false, error: valid.error};
+
+    if (isEmployeeMode) {
+      const res = await runEmployeeMutation(
+        'create_depense',
+        valid.data as unknown as Record<string, unknown>,
+        valid.data.type_depense === 'achat_marchandise' ? 'Achat de marchandises' : 'Dépense caisse'
+      );
+      return res;
+    }
+
+    const {error} = await supabase.from('depenses').insert({
+      etablissement_id: valid.data.etablissement_id,
+      type_depense: valid.data.type_depense,
+      montant: valid.data.montant,
+      motif: valid.data.motif ?? null,
+      cree_par: valid.data.cree_par || operatorName,
+      client_request_id: valid.data.client_request_id,
+    });
+    if (error) {
+      // Idempotence : si ce client_request_id existe déjà, on ne soustrait jamais deux fois
+      if (error.code === '23505') {
+        await loadWorkspace(etab.id);
+        return {ok: true, duplicate: true};
+      }
+      return {ok: false, error: error.message};
+    }
+    await loadWorkspace(etab.id);
+    broadcastWorkspaceChange('create_depense');
+    return {ok: true};
+  };
+
   const handleCreateEmploye = async (
     e: Omit<Employe, 'id' | 'created_at' | 'profil_id' | 'actif'>
   ) => {
@@ -4166,7 +4285,10 @@ export default function App() {
                   livraisons={livraisons}
                   menageTasks={menageTasks}
                   clientsWhatsApp={clientsWhatsApp}
+                  depenses={depenses}
                   operatorRole={operatorRole}
+                  readOnly={readOnlyState.readOnly}
+                  onCreateDepense={handleCreateDepense}
                   onUpsertClientWhatsApp={handleUpsertClientWhatsApp}
                   onDeleteClientWhatsApp={handleDeleteClientWhatsApp}
                 />

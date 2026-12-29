@@ -29,6 +29,8 @@ export interface TicketPdfParams {
   caissierNom: string;
   modePaiement?: string;
   clientNom?: string;
+  /** Date originale du ticket lors d'un re-téléchargement depuis l'historique. */
+  dateIso?: string;
 }
 
 export function printTicketElementOnly(
@@ -186,7 +188,7 @@ export function downloadTicketPdf(params: TicketPdfParams) {
     8,
     true
   );
-  centerText(formatDateTime(new Date().toISOString()), 7);
+  centerText(formatDateTime(params.dateIso || commande.paid_at || new Date().toISOString()), 7);
   y += 1;
   dashedLine();
 

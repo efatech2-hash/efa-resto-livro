@@ -51,7 +51,90 @@ export function getStockStatus(item: Pick<StockItem, 'quantite' | 'seuil_alerte'
 }
 
 /**
+ * Returns true if a recipe ingredient uses the new per-dish allocation cap.
+ * Legacy ingredients created before this feature return false.
+ */
+export function hasDishAllocation(ing?: Partial<RecetteIngredient> | null): boolean {
+  if (!ing) return false;
+  return (
+    (ing.quantite_destinee_restante !== null && ing.quantite_destinee_restante !== undefined) ||
+    (ing.quantite_destinee !== null && ing.quantite_destinee !== undefined)
+  );
+}
+
+/**
+ * Returns the remaining allocated quantity reserved for a dish ingredient,
+ * or null if this ingredient is a legacy unallocated link.
+ */
+export function getDishRemainingAllocation(ing?: Partial<RecetteIngredient> | null): number | null {
+  if (!hasDishAllocation(ing)) return null;
+  if (ing!.quantite_destinee_restante !== null && ing!.quantite_destinee_restante !== undefined) {
+    return safeQty(ing!.quantite_destinee_restante);
+  }
+  return safeQty(ing!.quantite_destinee);
+}
+
+/**
+ * Sums remaining allocated quantities across active menus for a given stock item.
+ * Optionally excludes a menu ID (when editing that dish's own allocation).
+ */
+export function getAllocatedTotalForStock(
+  stockId: string,
+  menus: Array<Pick<MenuItem, 'id' | 'recette'> & {actif?: boolean}>,
+  excludeMenuId?: string | null
+): number {
+  if (!stockId || !Array.isArray(menus) || menus.length === 0) return 0;
+  let total = 0;
+  for (const m of menus) {
+    if (!m || m.actif === false) continue;
+    if (excludeMenuId && m.id === excludeMenuId) continue;
+    const recipe = Array.isArray(m.recette) ? m.recette : [];
+    for (const ing of recipe) {
+      if (!ing || ing.stock_id !== stockId) continue;
+      const alloc = getDishRemainingAllocation(ing);
+      if (alloc !== null && alloc > 0) {
+        total += alloc;
+      }
+    }
+  }
+  return roundQty(total);
+}
+
+export interface StockAllocationSummary {
+  total: number;
+  allocatedOthers: number;
+  freeAvailable: number;
+  isOverAllocated: boolean;
+  hasAnyAllocation: boolean;
+}
+
+/**
+ * Computes real stock vs allocated quantities vs free unallocated pool.
+ * Never returns negative freeAvailable. Flags isOverAllocated if real stock
+ * dropped below the sum of active dish allocations.
+ */
+export function getStockAllocationSummary(
+  stockItem: Pick<StockItem, 'id' | 'quantite'>,
+  menus: Array<Pick<MenuItem, 'id' | 'recette'> & {actif?: boolean}>,
+  excludeMenuId?: string | null
+): StockAllocationSummary {
+  const total = safeQty(stockItem.quantite);
+  const allocatedOthers = getAllocatedTotalForStock(stockItem.id, menus, excludeMenuId);
+  const rawFree = total - allocatedOthers;
+  const hasAnyAllocation = allocatedOthers > 0;
+  return {
+    total,
+    allocatedOthers,
+    freeAvailable: rawFree > 1e-9 ? roundQty(rawFree) : 0,
+    isOverAllocated: allocatedOthers > total + 1e-9,
+    hasAnyAllocation,
+  };
+}
+
+/**
  * Estimates how many servings of a menu item can be made with current stock.
+ * Uses the dish's remaining allocated quantity (capped by real stock) when set,
+ * or falls back to total real stock for legacy unallocated links.
  * Returns null if the menu item has no valid linked stock ingredient.
  */
 export function estimateRemainingServings(
@@ -70,7 +153,9 @@ export function estimateRemainingServings(
     if (needed <= 0) continue;
     const st = stockMap.get(ing.stock_id);
     if (!st) continue;
-    const avail = safeQty(st.quantite);
+    const realAvail = safeQty(st.quantite);
+    const allocatedAvail = getDishRemainingAllocation(ing);
+    const avail = allocatedAvail !== null ? Math.min(realAvail, allocatedAvail) : realAvail;
     const possible = Math.floor(avail / needed + 1e-9);
     const clamped = Number.isFinite(possible) ? Math.max(0, possible) : 0;
     if (minServings === null || clamped < minServings) {

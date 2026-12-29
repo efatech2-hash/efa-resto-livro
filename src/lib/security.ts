@@ -206,7 +206,28 @@ export const RecetteIngredientSchema = z.object({
   nom: z.string().trim().min(1).max(120),
   quantite: z.number().finite().positive().max(10_000),
   unite: z.string().trim().max(40).optional(),
+  quantite_destinee: z.number().finite().min(0, 'Quantité destinée négative interdite').max(1_000_000).nullable().optional(),
+  quantite_destinee_restante: z.number().finite().min(0, 'Quantité destinée restante négative interdite').max(1_000_000).nullable().optional(),
 });
+
+export const DepenseSchema = z
+  .object({
+    etablissement_id: uuidSchema,
+    type_depense: z.enum(['depense', 'achat_marchandise']),
+    montant: z.number().finite().int('Le montant doit être un nombre entier').positive('Le montant doit être supérieur à 0').max(500_000_000),
+    motif: z.string().trim().max(300).nullable().optional(),
+    cree_par: z.string().trim().max(120).nullable().optional(),
+    client_request_id: uuidSchema,
+  })
+  .superRefine((val, ctx) => {
+    if (val.type_depense === 'depense' && !val.motif?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Le motif est obligatoire pour une dépense.',
+        path: ['motif'],
+      });
+    }
+  });
 
 export const MenuSchema = z.object({
   etablissement_id: uuidSchema,

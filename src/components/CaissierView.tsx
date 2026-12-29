@@ -110,7 +110,13 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
   const [bonModal, setBonModal] = useState<Commande | null>(null);
   const [payModal, setPayModal] = useState<Commande | null>(null);
   const [showRoomVerifyModal, setShowRoomVerifyModal] = useState(false);
-  const [ticketModal, setTicketModal] = useState<{commande: Commande; mode: string; client?: string} | null>(null);
+  const [ticketModal, setTicketModal] = useState<{
+    commande: Commande;
+    mode: string;
+    client?: string;
+    dateIso?: string;
+    caissierNom?: string;
+  } | null>(null);
 
   const [payMode, setPayMode] = useState<ModePaiement | 'SUR_CHAMBRE'>('espèces');
   const [creditNom, setCreditNom] = useState('');
@@ -154,6 +160,7 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
   const history24h = useMemo(() => {
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
     const isManagerOrPatron = operatorRole === 'patron' || operatorRole === 'gerant';
+    const cmdById = new Map(commandes.map((c) => [c.id, c]));
     const items: Array<{
       id: string;
       date: string;
@@ -161,11 +168,20 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
       detail: string;
       caissier: string;
       montant: number;
+      receipt?: {
+        commande: Commande;
+        modePaiement: string;
+        caissierNom: string;
+        clientNom?: string;
+        dateIso: string;
+      };
     }> = [];
 
     for (const p of paiements) {
       if (new Date(p.created_at).getTime() < cutoff) continue;
       if (!isManagerOrPatron && p.caissier_nom !== operatorName) continue;
+      const isPaid = p.mode_paiement.toLowerCase() !== 'credit';
+      const linkedCmd = p.commande_id ? cmdById.get(p.commande_id) : undefined;
       items.push({
         id: `pay-${p.id}`,
         date: p.created_at,
@@ -176,6 +192,16 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
         detail: `${p.client_nom || 'Comptoir'}${p.reference ? ` · ${p.reference}` : ''}`,
         caissier: p.caissier_nom,
         montant: p.montant || 0,
+        receipt:
+          isPaid && linkedCmd
+            ? {
+                commande: linkedCmd,
+                modePaiement: p.mode_paiement,
+                caissierNom: p.caissier_nom || operatorName,
+                clientNom: p.client_nom || linkedCmd.client_nom || undefined,
+                dateIso: p.created_at,
+              }
+            : undefined,
       });
     }
 
@@ -542,16 +568,62 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
             ) : (
               history24h.map((item) => (
                 <div key={item.id} className="p-4 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <p className="font-bold text-sm text-[#161614]">{item.action}</p>
                     <p className="text-xs text-stone-500 truncate">
                       {item.caissier} · {item.detail}
                     </p>
                     <p className="font-mono text-[11px] text-stone-400 mt-0.5">{formatDateTime(item.date)}</p>
                   </div>
-                  <span className="font-mono text-base font-extrabold text-emerald-800 tabular-nums shrink-0">
-                    {formatFCFA(item.montant)}
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono text-base font-extrabold text-emerald-800 tabular-nums">
+                      {formatFCFA(item.montant)}
+                    </span>
+                    {item.receipt && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const r = item.receipt!;
+                            downloadTicketPdf({
+                              kind: 'TICKET',
+                              etab,
+                              commande: r.commande,
+                              caissierNom: r.caissierNom,
+                              modePaiement: r.modePaiement,
+                              clientNom: r.clientNom,
+                              dateIso: r.dateIso,
+                            });
+                          }}
+                          title="Télécharger le reçu PDF"
+                          aria-label={`Télécharger le reçu ${item.receipt.commande.numero_bon}`}
+                          className="p-2 rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300 transition-colors min-h-[40px] min-w-[40px] inline-flex items-center justify-center"
+                        >
+                          <Download className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const r = item.receipt!;
+                            setWaModalNote(null);
+                            setShowWaForm(false);
+                            setTicketModal({
+                              commande: r.commande,
+                              mode: r.modePaiement,
+                              client: r.clientNom,
+                              dateIso: r.dateIso,
+                              caissierNom: r.caissierNom,
+                            });
+                          }}
+                          title="Voir / Réimprimer le reçu"
+                          aria-label={`Réimprimer le reçu ${item.receipt.commande.numero_bon}`}
+                          className="p-2 rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 transition-colors min-h-[40px] min-w-[40px] inline-flex items-center justify-center"
+                        >
+                          <Printer className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               ))
             )}
@@ -567,12 +639,13 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
                   <th className="px-4 py-3">Caissier</th>
                   <th className="px-4 py-3">Détail</th>
                   <th className="px-4 py-3 text-right">Montant</th>
+                  <th className="px-4 py-3 text-right">Reçu</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
                 {history24h.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-10 text-center text-xs text-stone-500">
+                    <td colSpan={6} className="px-4 py-10 text-center text-xs text-stone-500">
                       Aucune action enregistrée sur les dernières 24 heures.
                     </td>
                   </tr>
@@ -587,6 +660,55 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
                       <td className="px-4 py-3 text-xs text-stone-500">{item.detail}</td>
                       <td className="px-4 py-3 text-right font-mono font-bold text-emerald-800 tabular-nums">
                         {formatFCFA(item.montant)}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {item.receipt ? (
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const r = item.receipt!;
+                                downloadTicketPdf({
+                                  kind: 'TICKET',
+                                  etab,
+                                  commande: r.commande,
+                                  caissierNom: r.caissierNom,
+                                  modePaiement: r.modePaiement,
+                                  clientNom: r.clientNom,
+                                  dateIso: r.dateIso,
+                                });
+                              }}
+                              title="Télécharger le reçu PDF (identique à l'original)"
+                              aria-label={`Télécharger le reçu ${item.receipt.commande.numero_bon}`}
+                              className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-emerald-50 hover:text-emerald-800 hover:border-emerald-300 transition-colors"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              PDF
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const r = item.receipt!;
+                                setWaModalNote(null);
+                                setShowWaForm(false);
+                                setTicketModal({
+                                  commande: r.commande,
+                                  mode: r.modePaiement,
+                                  client: r.clientNom,
+                                  dateIso: r.dateIso,
+                                  caissierNom: r.caissierNom,
+                                });
+                              }}
+                              title="Voir / Réimprimer le reçu"
+                              aria-label={`Réimprimer le reçu ${item.receipt.commande.numero_bon}`}
+                              className="p-1.5 rounded-lg border border-stone-200 bg-white text-stone-700 hover:bg-stone-100 transition-colors inline-flex items-center justify-center"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-stone-300">—</span>
+                        )}
                       </td>
                     </tr>
                   ))
@@ -1305,11 +1427,11 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
                 <p className="font-bold text-sm text-[#161614] break-words">{etab.nom}</p>
                 <p>{etab.ville || ''} {etab.telephone ? `· ${etab.telephone}` : ''}</p>
                 <p>TICKET CAISSE · {ticketModal.commande.numero_bon}</p>
-                <p>{formatDateTime(new Date().toISOString())}</p>
+                <p>{formatDateTime(ticketModal.dateIso || ticketModal.commande.paid_at || new Date().toISOString())}</p>
               </div>
               <p className="break-words"><strong>Service :</strong> {ticketModal.commande.cible}</p>
               <p className="break-words"><strong>Serveur :</strong> {ticketModal.commande.serveur_nom}</p>
-              <p className="break-words"><strong>Caissier :</strong> {operatorName}</p>
+              <p className="break-words"><strong>Caissier :</strong> {ticketModal.caissierNom || operatorName}</p>
               {(ticketModal.client || ticketModal.commande.client_nom || ticketModal.commande.client_tel) && (
                 <p className="break-words">
                   <strong>{t('clientLabel')} :</strong>{' '}
@@ -1383,9 +1505,10 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
                     kind: 'TICKET',
                     etab,
                     commande: ticketModal.commande,
-                    caissierNom: operatorName,
+                    caissierNom: ticketModal.caissierNom || operatorName,
                     modePaiement: ticketModal.mode,
                     clientNom: cleanName,
+                    dateIso: ticketModal.dateIso,
                   });
                   const msg = buildReceiptWhatsAppText({
                     etab,
@@ -1455,9 +1578,10 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
                       kind: 'TICKET',
                       etab,
                       commande: ticketModal.commande,
-                      caissierNom: operatorName,
+                      caissierNom: ticketModal.caissierNom || operatorName,
                       modePaiement: ticketModal.mode,
                       clientNom: ticketModal.client,
+                      dateIso: ticketModal.dateIso,
                     },
                     () => setWaModalNote(t('printFallbackPdfNote'))
                   )
@@ -1474,9 +1598,10 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
                     kind: 'TICKET',
                     etab,
                     commande: ticketModal.commande,
-                    caissierNom: operatorName,
+                    caissierNom: ticketModal.caissierNom || operatorName,
                     modePaiement: ticketModal.mode,
                     clientNom: ticketModal.client,
+                    dateIso: ticketModal.dateIso,
                   })
                 }
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 py-2.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 min-h-[44px]"
@@ -1512,9 +1637,10 @@ export const CaissierView: React.FC<CaissierViewProps> = ({
                       kind: 'TICKET',
                       etab,
                       commande: ticketModal.commande,
-                      caissierNom: operatorName,
+                      caissierNom: ticketModal.caissierNom || operatorName,
                       modePaiement: ticketModal.mode,
                       clientNom: existingName,
+                      dateIso: ticketModal.dateIso,
                     });
                     const msg = buildReceiptWhatsAppText({
                       etab,

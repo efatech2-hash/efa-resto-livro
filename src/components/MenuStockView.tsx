@@ -40,7 +40,10 @@ import {
   estimateRemainingServings,
   formatQty,
   formatSignedQty,
+  getDishRemainingAllocation,
+  getStockAllocationSummary,
   getStockStatus,
+  hasDishAllocation,
   isMovementToday,
   roundQty,
   safeQty,
@@ -161,6 +164,9 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   const [mCout, setMCout] = useState(700);
   const [mPhoto, setMPhoto] = useState('');
   const [mRecette, setMRecette] = useState<RecetteIngredient[]>([]);
+  const [mPhotoBusy, setMPhotoBusy] = useState(false);
+  const [menuModalError, setMenuModalError] = useState<string | null>(null);
+  const [stockModalError, setStockModalError] = useState<string | null>(null);
 
   // Internet dish photo search (clean & empty on open, no default suggested dishes)
   const [photoQuery, setPhotoQuery] = useState('');
@@ -169,9 +175,33 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   const [photoSearching, setPhotoSearching] = useState(false);
   const [photoSearchedOnce, setPhotoSearchedOnce] = useState(false);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const restoredDraftRef = useRef<string | null>(null);
 
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
+
+  const menuDraftKey = `efa_menu_draft_v1_${etab.id}`;
+  const menuPhotoDraftKey = `efa_menu_photo_draft_v1_${etab.id}`;
+  const stockDraftKey = `efa_stock_draft_v1_${etab.id}`;
+  const stockPhotoDraftKey = `efa_stock_photo_draft_v1_${etab.id}`;
+
+  const clearMenuDraft = () => {
+    try {
+      window.sessionStorage.removeItem(menuDraftKey);
+      window.sessionStorage.removeItem(menuPhotoDraftKey);
+    } catch {
+      // Ignore storage restrictions
+    }
+  };
+
+  const clearStockDraft = () => {
+    try {
+      window.sessionStorage.removeItem(stockDraftKey);
+      window.sessionStorage.removeItem(stockPhotoDraftKey);
+    } catch {
+      // Ignore storage restrictions
+    }
+  };
 
   const runImmediatePhotoSearch = async (raw: string) => {
     const clean = raw.trim();
@@ -231,6 +261,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setMCout(700);
     setMPhoto('');
     setMRecette([]);
+    setMenuModalError(null);
     setPhotoQuery('');
     setPhotoSearchCustom(false);
     setPhotoResults([]);
@@ -247,12 +278,20 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setMCout(menu.cout_revient || 0);
     setMPhoto(menu.photo_url || '');
     setMRecette(Array.isArray(menu.recette) ? menu.recette.map((r) => ({...r})) : []);
+    setMenuModalError(null);
     setPhotoQuery('');
     setPhotoSearchCustom(true);
     setPhotoResults([]);
     setPhotoSearching(false);
     setPhotoSearchedOnce(false);
     setShowNewMenu(true);
+  };
+
+  const closeMenuModal = () => {
+    clearMenuDraft();
+    setMenuModalError(null);
+    setShowNewMenu(false);
+    setEditingMenu(null);
   };
 
   const handleLocalPhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -262,57 +301,76 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
 
     const rl = checkRateLimit('upload_photo', 20, 60_000);
     if (!rl.allowed) {
-      setFeedback(`Trop d’imports d’images. Patientez ${rl.retryAfterSec}s.`);
+      setMenuModalError(`Trop d’imports d’images. Patientez ${rl.retryAfterSec}s.`);
       return;
     }
 
-    const check = await validateImageUploadFile(file);
-    if (!check.ok) {
-      setFeedback(check.error);
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
-      const safeRaw = sanitizeImageUrl(rawDataUrl);
-      if (!safeRaw) {
-        setFeedback('Format image non autorisé.');
+    setMPhotoBusy(true);
+    setMenuModalError(null);
+    try {
+      const check = await validateImageUploadFile(file);
+      if (!check.ok) {
+        setMenuModalError(check.error);
+        setMPhotoBusy(false);
         return;
       }
-      const img = new Image();
-      img.onerror = () => setFeedback('Impossible de décoder cette image.');
-      img.onload = () => {
-        try {
-          const maxDim = 640;
-          let {width, height} = img;
-          if (width > maxDim || height > maxDim) {
-            if (width >= height) {
-              height = Math.round((height * maxDim) / width);
-              width = maxDim;
-            } else {
-              width = Math.round((width * maxDim) / height);
-              height = maxDim;
-            }
-          }
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            setMPhoto(safeRaw);
-            return;
-          }
-          ctx.drawImage(img, 0, 0, width, height);
-          const compressed = canvas.toDataURL('image/jpeg', 0.8);
-          setMPhoto(sanitizeImageUrl(compressed) || safeRaw);
-        } catch {
-          setMPhoto(safeRaw);
-        }
+
+      const reader = new FileReader();
+      reader.onerror = () => {
+        setMenuModalError('Impossible de lire cette photo. Vous pouvez enregistrer sans photo ou réessayer.');
+        setMPhotoBusy(false);
       };
-      img.src = safeRaw;
-    };
-    reader.readAsDataURL(file);
+      reader.onload = () => {
+        const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+        const safeRaw = sanitizeImageUrl(rawDataUrl);
+        if (!safeRaw) {
+          setMenuModalError('Format image non autorisé.');
+          setMPhotoBusy(false);
+          return;
+        }
+        const img = new Image();
+        img.onerror = () => {
+          setMenuModalError('Impossible de décoder cette image. Essayez une autre photo.');
+          setMPhotoBusy(false);
+        };
+        img.onload = () => {
+          try {
+            const maxDim = 560;
+            let {width, height} = img;
+            if (width > maxDim || height > maxDim) {
+              if (width >= height) {
+                height = Math.round((height * maxDim) / width);
+                width = maxDim;
+              } else {
+                width = Math.round((width * maxDim) / height);
+                height = maxDim;
+              }
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) {
+              setMPhoto(safeRaw);
+              setMPhotoBusy(false);
+              return;
+            }
+            ctx.drawImage(img, 0, 0, width, height);
+            const compressed = canvas.toDataURL('image/jpeg', 0.76);
+            setMPhoto(sanitizeImageUrl(compressed) || safeRaw);
+          } catch {
+            setMPhoto(safeRaw);
+          } finally {
+            setMPhotoBusy(false);
+          }
+        };
+        img.src = safeRaw;
+      };
+      reader.readAsDataURL(file);
+    } catch {
+      setMenuModalError('Erreur lors du traitement de la photo. Vous pouvez enregistrer sans photo.');
+      setMPhotoBusy(false);
+    }
   };
 
   // Stock form (Create & Edit existing via Pencil)
@@ -347,6 +405,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setSPrixAchat(0);
     setSPhoto('');
     setSNote('');
+    setStockModalError(null);
     setShowNewStock(true);
   };
 
@@ -361,8 +420,156 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     setSPrixAchat(Math.round(Number(item.prix_achat_unitaire || 0)));
     setSPhoto(item.photo_url || '');
     setSNote('');
+    setStockModalError(null);
     setShowNewStock(true);
   };
+
+  const closeStockModal = () => {
+    clearStockDraft();
+    setStockModalError(null);
+    setShowNewStock(false);
+    setEditingStock(null);
+  };
+
+  const persistMenuDraftNow = () => {
+    try {
+      window.sessionStorage.setItem(
+        menuDraftKey,
+        JSON.stringify({
+          editingMenuId: editingMenu?.id ?? null,
+          mNom,
+          mCat,
+          mPrix,
+          mCout,
+          mRecette,
+          photoQuery,
+          photoSearchCustom,
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+    // Photo enregistrée séparément en best-effort pour ne jamais perdre les champs texte
+    try {
+      if (mPhoto) {
+        window.sessionStorage.setItem(menuPhotoDraftKey, mPhoto);
+      } else {
+        window.sessionStorage.removeItem(menuPhotoDraftKey);
+      }
+    } catch {
+      // Ignore photo quota error
+    }
+  };
+
+  const persistStockDraftNow = () => {
+    try {
+      window.sessionStorage.setItem(
+        stockDraftKey,
+        JSON.stringify({
+          editingStockId: editingStock?.id ?? null,
+          sNom,
+          sCat,
+          sUnite,
+          sQty,
+          sAjoutRapide,
+          sSeuil,
+          sPrixAchat,
+          sNote,
+        })
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+    try {
+      if (sPhoto) {
+        window.sessionStorage.setItem(stockPhotoDraftKey, sPhoto);
+      } else {
+        window.sessionStorage.removeItem(stockPhotoDraftKey);
+      }
+    } catch {
+      // Ignore photo quota error
+    }
+  };
+
+  // Sauvegarde automatique des brouillons tant qu'une modale est ouverte
+  useEffect(() => {
+    if (!showNewMenu) return;
+    persistMenuDraftNow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showNewMenu, editingMenu?.id, mNom, mCat, mPrix, mCout, mRecette, mPhoto, photoQuery, photoSearchCustom]);
+
+  useEffect(() => {
+    if (!showNewStock) return;
+    persistStockDraftNow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showNewStock, editingStock?.id, sNom, sCat, sUnite, sQty, sAjoutRapide, sSeuil, sPrixAchat, sPhoto, sNote]);
+
+  // Restauration immédiate du brouillon au retour d'une recharge d'onglet mobile (caméra / galerie)
+  useEffect(() => {
+    if (restoredDraftRef.current === etab.id) return;
+    restoredDraftRef.current = etab.id;
+    try {
+      const rawMenuDraft = window.sessionStorage.getItem(menuDraftKey);
+      if (rawMenuDraft) {
+        const d = JSON.parse(rawMenuDraft) as {
+          editingMenuId?: string | null;
+          mNom?: string;
+          mCat?: 'boisson' | 'plat' | 'grillade';
+          mPrix?: number;
+          mCout?: number;
+          mRecette?: RecetteIngredient[];
+          photoQuery?: string;
+          photoSearchCustom?: boolean;
+        };
+        const foundMenu = d.editingMenuId ? menus.find((m) => m.id === d.editingMenuId) || null : null;
+        setSubTab('menu');
+        setEditingMenu(foundMenu);
+        setMNom(d.mNom ?? '');
+        setMCat(d.mCat ?? (isBarOnly ? 'boisson' : 'plat'));
+        setMPrix(typeof d.mPrix === 'number' ? d.mPrix : 1500);
+        setMCout(typeof d.mCout === 'number' ? d.mCout : 700);
+        setMRecette(Array.isArray(d.mRecette) ? d.mRecette : []);
+        setPhotoQuery(d.photoQuery ?? '');
+        setPhotoSearchCustom(Boolean(d.photoSearchCustom));
+        const savedMenuPhoto = window.sessionStorage.getItem(menuPhotoDraftKey);
+        if (savedMenuPhoto) setMPhoto(savedMenuPhoto);
+        setShowNewMenu(true);
+        return;
+      }
+
+      const rawStockDraft = window.sessionStorage.getItem(stockDraftKey);
+      if (rawStockDraft) {
+        const d = JSON.parse(rawStockDraft) as {
+          editingStockId?: string | null;
+          sNom?: string;
+          sCat?: StockItem['categorie'];
+          sUnite?: string;
+          sQty?: number;
+          sAjoutRapide?: number;
+          sSeuil?: number;
+          sPrixAchat?: number;
+          sNote?: string;
+        };
+        const foundStock = d.editingStockId ? stock.find((s) => s.id === d.editingStockId) || null : null;
+        setSubTab('stock');
+        setEditingStock(foundStock);
+        setSNom(d.sNom ?? '');
+        setSCat(d.sCat ?? (isBarOnly ? 'boisson' : 'cuisine'));
+        setSUnite(d.sUnite ?? (isBarOnly ? 'bouteille' : 'kilo'));
+        setSQty(typeof d.sQty === 'number' ? d.sQty : 0);
+        setSAjoutRapide(typeof d.sAjoutRapide === 'number' ? d.sAjoutRapide : 0);
+        setSSeuil(typeof d.sSeuil === 'number' ? d.sSeuil : 1);
+        setSPrixAchat(typeof d.sPrixAchat === 'number' ? d.sPrixAchat : 0);
+        setSNote(d.sNote ?? '');
+        const savedStockPhoto = window.sessionStorage.getItem(stockPhotoDraftKey);
+        if (savedStockPhoto) setSPhoto(savedStockPhoto);
+        setShowNewStock(true);
+      }
+    } catch {
+      // Ignore corrupted draft
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [etab.id]);
 
   const handleStockPhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -371,35 +578,36 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
 
     const rl = checkRateLimit('upload_stock_photo', 20, 60_000);
     if (!rl.allowed) {
-      setFeedback(`Trop d’imports d’images. Patientez ${rl.retryAfterSec}s.`);
+      setStockModalError(`Trop d’imports d’images. Patientez ${rl.retryAfterSec}s.`);
       return;
     }
 
     setSPhotoBusy(true);
+    setStockModalError(null);
     try {
       const check = await validateImageUploadFile(file);
       if (!check.ok) {
-        setFeedback(check.error);
+        setStockModalError(check.error);
         setSPhotoBusy(false);
         return;
       }
 
       const reader = new FileReader();
       reader.onerror = () => {
-        setFeedback('Impossible de lire la photo sélectionnée. L’article peut être enregistré sans photo.');
+        setStockModalError('Impossible de lire la photo sélectionnée. L’article peut être enregistré sans photo.');
         setSPhotoBusy(false);
       };
       reader.onload = () => {
         const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
         const safeRaw = sanitizeImageUrl(rawDataUrl);
         if (!safeRaw) {
-          setFeedback('Format image non autorisé.');
+          setStockModalError('Format image non autorisé.');
           setSPhotoBusy(false);
           return;
         }
         const img = new Image();
         img.onerror = () => {
-          setFeedback('Impossible de décoder cette image. Essayez une autre photo.');
+          setStockModalError('Impossible de décoder cette image. Essayez une autre photo.');
           setSPhotoBusy(false);
         };
         img.onload = () => {
@@ -437,7 +645,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
       };
       reader.readAsDataURL(file);
     } catch {
-      setFeedback('Erreur lors du traitement de la photo. Vous pouvez enregistrer sans photo.');
+      setStockModalError('Erreur lors du traitement de la photo. Vous pouvez enregistrer sans photo.');
       setSPhotoBusy(false);
     }
   };
@@ -487,18 +695,87 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   const handleAddMenu = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) return;
-    // Only keep recipe rows that reference a real stock item and positive quantity
-    const cleanedRecette: RecetteIngredient[] = mRecette
-      .filter((r) => r.stock_id && safeQty(r.quantite) > 0)
-      .map((r) => {
-        const st = stock.find((s) => s.id === r.stock_id);
-        return {
+    setMenuModalError(null);
+
+    const activeRows = mRecette.filter((r) => r.stock_id && safeQty(r.quantite) > 0);
+    const originalByStockId = new Map<string, RecetteIngredient>();
+    if (editingMenu && Array.isArray(editingMenu.recette)) {
+      for (const orig of editingMenu.recette) {
+        if (orig?.stock_id) originalByStockId.set(orig.stock_id, orig);
+      }
+    }
+
+    // Contrôle obligatoire + blocage réalité sur les quantités destinées par plat
+    const requestedTotalsByStock = new Map<string, number>();
+    const cleanedRecette: RecetteIngredient[] = [];
+
+    for (const r of activeRows) {
+      const st = stock.find((s) => s.id === r.stock_id);
+      const unitLabel = st?.unite || r.unite || 'unité';
+      const orig = originalByStockId.get(r.stock_id);
+      const wasLegacyUnallocated = Boolean(orig && !hasDishAllocation(orig));
+      const rowHasAlloc =
+        r.quantite_destinee !== null &&
+        r.quantite_destinee !== undefined &&
+        String(r.quantite_destinee) !== '';
+
+      if (!rowHasAlloc) {
+        if (!wasLegacyUnallocated) {
+          setMenuModalError(
+            `Veuillez indiquer la quantité de « ${st?.nom || r.nom} » destinée à ce plat (${unitLabel}).`
+          );
+          return;
+        }
+        // Ancien plat lié sans quantité destinée : préservé tel quel sans inventer d'allocation
+        cleanedRecette.push({
           stock_id: r.stock_id,
           nom: st?.nom || r.nom,
           quantite: roundQty(safeQty(r.quantite)),
-          unite: st?.unite || r.unite,
-        };
+          unite: unitLabel,
+        });
+        continue;
+      }
+
+      const destVal = roundQty(safeQty(r.quantite_destinee));
+      if (destVal <= 0) {
+        setMenuModalError(
+          `La quantité destinée de « ${st?.nom || r.nom} » doit être supérieure à 0 ${unitLabel}.`
+        );
+        return;
+      }
+
+      requestedTotalsByStock.set(
+        r.stock_id,
+        roundQty((requestedTotalsByStock.get(r.stock_id) || 0) + destVal)
+      );
+
+      // Si l'allocation n'a pas changé lors de l'édition, conserve la valeur initiale et restante exactes
+      const origRem = orig ? getDishRemainingAllocation(orig) : null;
+      const unchangedExisting =
+        origRem !== null && Math.abs(destVal - origRem) < 1e-6 && orig?.quantite_destinee != null;
+
+      cleanedRecette.push({
+        stock_id: r.stock_id,
+        nom: st?.nom || r.nom,
+        quantite: roundQty(safeQty(r.quantite)),
+        unite: unitLabel,
+        quantite_destinee: unchangedExisting ? safeQty(orig!.quantite_destinee) : destVal,
+        quantite_destinee_restante: unchangedExisting ? origRem : destVal,
       });
+    }
+
+    // Blocage strict : la somme destinée à tous les plats ne peut jamais dépasser le stock réel
+    for (const [stockId, requested] of requestedTotalsByStock.entries()) {
+      const st = stock.find((s) => s.id === stockId);
+      if (!st) continue;
+      const summary = getStockAllocationSummary(st, menus, editingMenu?.id);
+      if (requested > summary.freeAvailable + 1e-6) {
+        setMenuModalError(
+          `Impossible : il ne reste que ${formatQty(summary.freeAvailable)} ${st.unite} non destinés sur ${formatQty(summary.total)} ${st.unite}. Réduisez à ${formatQty(summary.freeAvailable)} ${st.unite} maximum ou ajoutez du stock.`
+        );
+        return;
+      }
+    }
 
     const candidate = {
       etablissement_id: etab.id,
@@ -513,7 +790,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     };
     const valid = validateWithSchema(MenuSchema, candidate);
     if (!valid.ok) {
-      setFeedback(valid.error);
+      setMenuModalError(valid.error);
       return;
     }
 
@@ -528,12 +805,14 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
             photo_url: valid.data.photo_url ?? null,
           });
     if (!res.ok) {
-      setFeedback(res.error || 'Erreur enregistrement produit');
+      setMenuModalError(res.error || 'Erreur enregistrement produit');
       return;
     }
     const wasEdit = Boolean(editingMenu);
+    clearMenuDraft();
     setShowNewMenu(false);
     setEditingMenu(null);
+    setMenuModalError(null);
     setMNom('');
     setMPhoto('');
     setMRecette([]);
@@ -552,6 +831,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
   const handleAddStock = async (e: React.FormEvent) => {
     e.preventDefault();
     if (readOnly) return;
+    setStockModalError(null);
     const cleanUnite = sanitizeText(sUnite, 40) || 'pièce';
     const cleanPhoto = sanitizeImageUrl(sPhoto);
 
@@ -571,11 +851,13 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
         note: sanitizeText(sNote, 300) || null,
       });
       if (!res.ok) {
-        setFeedback(res.error || 'Erreur modification stock');
+        setStockModalError(res.error || 'Erreur modification stock');
         return;
       }
+      clearStockDraft();
       setShowNewStock(false);
       setEditingStock(null);
+      setStockModalError(null);
       setSNom('');
       setSPhoto('');
       setSAjoutRapide(0);
@@ -600,7 +882,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
     };
     const valid = validateWithSchema(StockSchema, candidate);
     if (!valid.ok) {
-      setFeedback(valid.error);
+      setStockModalError(valid.error);
       return;
     }
     const res = await onCreateStock({
@@ -608,10 +890,12 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
       photo_url: valid.data.photo_url ?? null,
     });
     if (!res.ok) {
-      setFeedback(res.error || 'Erreur ajout stock');
+      setStockModalError(res.error || 'Erreur ajout stock');
       return;
     }
+    clearStockDraft();
     setShowNewStock(false);
+    setStockModalError(null);
     setSNom('');
     setSPhoto('');
     setFeedback(`Article de stock « ${valid.data.nom} » enregistré.`);
@@ -974,8 +1258,9 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                 Aucun article en stock. Ajoutez vos ingrédients (Riz, Poulet, Tomate, Huile, Boissons).
               </div>
             ) : (
-              stock.map((s) => {
+                  stock.map((s) => {
                 const status = getStockStatus(s);
+                const alloc = getStockAllocationSummary(s, menus);
                 const safePhoto = sanitizeImageUrl(s.photo_url);
                 const isConfirmDelete = confirmDeleteStockId === s.id;
                 const isBusyDelete = deletingId === s.id;
@@ -994,6 +1279,12 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                         <div className="min-w-0">
                           <p className="font-display text-base font-bold text-[#161614] truncate">{s.nom}</p>
                           <p className="text-xs capitalize text-stone-500">{s.categorie}</p>
+                          {alloc.hasAnyAllocation && (
+                            <p className={`text-[11px] font-mono mt-0.5 ${alloc.isOverAllocated ? 'text-amber-800 font-semibold' : 'text-stone-500'}`}>
+                              Destiné : {formatQty(alloc.allocatedOthers)} {s.unite} · Libre : {formatQty(alloc.freeAvailable)} {s.unite}
+                              {alloc.isOverAllocated ? ' (stock < destiné)' : ''}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
@@ -1105,6 +1396,7 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                   ) : (
                     stock.map((s) => {
                       const status = getStockStatus(s);
+                      const alloc = getStockAllocationSummary(s, menus);
                       const safePhoto = sanitizeImageUrl(s.photo_url);
                       const isConfirmDelete = confirmDeleteStockId === s.id;
                       const isBusyDelete = deletingId === s.id;
@@ -1120,7 +1412,19 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                                   className="w-10 h-10 rounded-lg object-cover border border-stone-200 shrink-0"
                                 />
                               )}
-                              <span className="font-semibold text-[#161614]">{s.nom}</span>
+                              <div>
+                                <span className="font-semibold text-[#161614] block">{s.nom}</span>
+                                {alloc.hasAnyAllocation && (
+                                  <span
+                                    className={`text-[11px] font-mono block ${
+                                      alloc.isOverAllocated ? 'text-amber-800 font-semibold' : 'text-stone-500'
+                                    }`}
+                                  >
+                                    Destiné : {formatQty(alloc.allocatedOthers)} {s.unite} · Libre : {formatQty(alloc.freeAvailable)} {s.unite}
+                                    {alloc.isOverAllocated ? ' (stock inférieur au total destiné)' : ''}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           </td>
                           <td className="px-4 py-3 text-xs capitalize text-stone-500">{s.categorie}</td>
@@ -1478,15 +1782,18 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
               </h3>
               <button
                 type="button"
-                onClick={() => {
-                  setShowNewMenu(false);
-                  setEditingMenu(null);
-                }}
+                onClick={closeMenuModal}
                 className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg hover:bg-stone-100"
               >
                 <X className="w-5 h-5 text-stone-400" />
               </button>
             </div>
+            {menuModalError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs font-semibold text-red-800 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{menuModalError}</span>
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-stone-700 mb-1">Nom *</label>
@@ -1650,19 +1957,27 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  onClick={() => cameraInputRef.current?.click()}
-                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-700 bg-emerald-50 px-3 py-2.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100 transition-colors min-h-[46px]"
+                  disabled={mPhotoBusy}
+                  onClick={() => {
+                    persistMenuDraftNow();
+                    cameraInputRef.current?.click();
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-700 bg-emerald-50 px-3 py-2.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 transition-colors min-h-[46px]"
                 >
                   <Camera className="w-4 h-4 shrink-0" />
-                  <span>Caméra</span>
+                  <span>{mPhotoBusy ? '...' : 'Caméra'}</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => galleryInputRef.current?.click()}
-                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-xs font-bold text-stone-700 hover:bg-stone-50 transition-colors min-h-[46px]"
+                  disabled={mPhotoBusy}
+                  onClick={() => {
+                    persistMenuDraftNow();
+                    galleryInputRef.current?.click();
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2.5 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-50 transition-colors min-h-[46px]"
                 >
                   <ImagePlus className="w-4 h-4 shrink-0" />
-                  <span>Importer</span>
+                  <span>{mPhotoBusy ? '...' : 'Importer'}</span>
                 </button>
               </div>
 
@@ -1701,13 +2016,15 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                         stock.find((s) => !usedIds.has(s.id)) ||
                         stock[0];
                       if (!nextStock) return;
-                      setMRecette((prev) => [
+                    setMRecette((prev) => [
                         ...prev,
                         {
                           stock_id: nextStock.id,
                           nom: nextStock.nom,
                           quantite: mCat === 'boisson' ? 1 : 0.5,
                           unite: nextStock.unite,
+                          quantite_destinee: null,
+                          quantite_destinee_restante: null,
                         },
                       ]);
                     }}
@@ -1734,70 +2051,185 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                   Aucun ingrédient lié (ce produit se vendra normalement sans modifier le stock).
                 </p>
               ) : (
-                <div className="space-y-2 max-h-52 overflow-y-auto pr-0.5">
+                <div className="space-y-2.5 max-h-64 overflow-y-auto pr-0.5">
                   {mRecette.map((row, idx) => {
                     const selectedStock = stock.find((s) => s.id === row.stock_id);
                     const unitLabel = selectedStock?.unite || row.unite || '';
+                    const allocSummary = selectedStock
+                      ? getStockAllocationSummary(selectedStock, menus, editingMenu?.id)
+                      : null;
+                    const origMatch = editingMenu?.recette?.find((o) => o.stock_id === row.stock_id);
+                    const isLegacyRow = Boolean(origMatch && !hasDishAllocation(origMatch));
+                    const destInputVal =
+                      row.quantite_destinee !== null && row.quantite_destinee !== undefined
+                        ? row.quantite_destinee
+                        : origMatch && hasDishAllocation(origMatch)
+                        ? getDishRemainingAllocation(origMatch) ?? ''
+                        : '';
+                    const numericDest = destInputVal === '' ? 0 : safeQty(destInputVal);
+                    const exceedsFree =
+                      allocSummary !== null && destInputVal !== '' && numericDest > allocSummary.freeAvailable + 1e-6;
                     return (
                       <div
                         key={`${row.stock_id}-${idx}`}
-                        className="flex flex-wrap sm:flex-nowrap items-center gap-2 rounded-xl border border-stone-200 bg-[#FAF9F6] p-2"
+                        className={`rounded-xl border p-2.5 space-y-2 ${
+                          exceedsFree
+                            ? 'border-red-300 bg-red-50/50'
+                            : 'border-stone-200 bg-[#FAF9F6]'
+                        }`}
                       >
-                        <select
-                          value={row.stock_id}
-                          onChange={(e) => {
-                            const nextId = e.target.value;
-                            const st = stock.find((s) => s.id === nextId);
-                            if (!st) return;
-                            setMRecette((prev) =>
-                              prev.map((item, i) =>
-                                i === idx
-                                  ? {...item, stock_id: st.id, nom: st.nom, unite: st.unite}
-                                  : item
-                              )
-                            );
-                          }}
-                          className="flex-1 min-w-[140px] rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs font-medium min-h-[40px]"
-                        >
-                          {stock.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.nom} ({formatQty(s.quantite)} {s.unite})
-                            </option>
-                          ))}
-                        </select>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <input
-                            type="number"
-                            step="any"
-                            min={0.001}
-                            value={row.quantite}
+                        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                          <select
+                            value={row.stock_id}
                             onChange={(e) => {
-                              const raw = e.target.value.replace(',', '.');
-                              const val = Number(raw);
+                              const nextId = e.target.value;
+                              const st = stock.find((s) => s.id === nextId);
+                              if (!st) return;
+                              setMenuModalError(null);
                               setMRecette((prev) =>
                                 prev.map((item, i) =>
                                   i === idx
-                                    ? {...item, quantite: Number.isFinite(val) ? val : 0}
+                                    ? {
+                                        ...item,
+                                        stock_id: st.id,
+                                        nom: st.nom,
+                                        unite: st.unite,
+                                        quantite_destinee: null,
+                                        quantite_destinee_restante: null,
+                                      }
                                     : item
                                 )
                               );
                             }}
-                            aria-label={`Quantité pour 1 ${mCat === 'boisson' ? 'boisson' : 'plat'}`}
-                            className="w-20 rounded-lg border border-stone-300 bg-white px-2 py-2 text-right font-mono text-xs min-h-[40px]"
-                          />
-                          <span className="text-[11px] font-semibold text-stone-600 min-w-[42px] truncate">
-                            {unitLabel}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setMRecette((prev) => prev.filter((_, i) => i !== idx))}
-                            title="Retirer cet ingrédient"
-                            aria-label="Retirer cet ingrédient"
-                            className="p-2 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 min-h-[40px]"
+                            className="flex-1 min-w-[140px] rounded-lg border border-stone-300 bg-white px-2.5 py-2 text-xs font-medium min-h-[40px]"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                            {stock.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.nom} ({formatQty(s.quantite)} {s.unite})
+                              </option>
+                            ))}
+                          </select>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <input
+                              type="number"
+                              step="any"
+                              min={0.001}
+                              value={row.quantite}
+                              onChange={(e) => {
+                                const raw = e.target.value.replace(',', '.');
+                                const val = Number(raw);
+                                setMRecette((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx
+                                      ? {...item, quantite: Number.isFinite(val) ? val : 0}
+                                      : item
+                                  )
+                                );
+                              }}
+                              title="Quantité consommée pour 1 plat"
+                              aria-label={`Quantité pour 1 ${mCat === 'boisson' ? 'boisson' : 'plat'}`}
+                              className="w-20 rounded-lg border border-stone-300 bg-white px-2 py-2 text-right font-mono text-xs min-h-[40px]"
+                            />
+                            <span className="text-[11px] font-semibold text-stone-600 min-w-[42px] truncate">
+                              {unitLabel}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setMenuModalError(null);
+                                setMRecette((prev) => prev.filter((_, i) => i !== idx));
+                              }}
+                              title="Retirer cet ingrédient"
+                              aria-label="Retirer cet ingrédient"
+                              className="p-2 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 min-h-[40px]"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
+
+                        {allocSummary && (
+                          <div className="space-y-1.5 border-t border-stone-200/70 pt-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                              <span className="text-stone-600">
+                                Stock total : <strong>{formatQty(allocSummary.total)} {unitLabel}</strong>
+                              </span>
+                              <span className="text-stone-600">
+                                Déjà destiné autres plats : <strong>{formatQty(allocSummary.allocatedOthers)} {unitLabel}</strong>
+                              </span>
+                              <span
+                                className={
+                                  allocSummary.freeAvailable > 0
+                                    ? 'text-emerald-800 font-bold'
+                                    : 'text-red-700 font-bold'
+                                }
+                              >
+                                Reste libre : {formatQty(allocSummary.freeAvailable)} {unitLabel}
+                              </span>
+                            </div>
+
+                            {allocSummary.isOverAllocated && (
+                              <p className="text-[11px] font-semibold text-amber-800">
+                                Attention : le stock réel ({formatQty(allocSummary.total)} {unitLabel}) est inférieur au total déjà destiné aux autres plats ({formatQty(allocSummary.allocatedOthers)} {unitLabel}).
+                              </p>
+                            )}
+
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                              <label className="text-[11px] font-semibold text-stone-700 flex-1">
+                                Quantité de ce stock destinée à ce plat {isLegacyRow ? '(facultatif · ancien lien)' : '*'}
+                              </label>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <input
+                                  type="number"
+                                  step="any"
+                                  min={0}
+                                  required={!isLegacyRow}
+                                  value={destInputVal}
+                                  placeholder="Ex : 5"
+                                  onChange={(e) => {
+                                    setMenuModalError(null);
+                                    const raw = e.target.value.replace(',', '.');
+                                    if (raw.trim() === '') {
+                                      setMRecette((prev) =>
+                                        prev.map((item, i) =>
+                                          i === idx
+                                            ? {...item, quantite_destinee: null, quantite_destinee_restante: null}
+                                            : item
+                                        )
+                                      );
+                                      return;
+                                    }
+                                    const val = Number(raw);
+                                    setMRecette((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx
+                                          ? {
+                                              ...item,
+                                              quantite_destinee: Number.isFinite(val) ? val : 0,
+                                              quantite_destinee_restante: Number.isFinite(val) ? val : 0,
+                                            }
+                                          : item
+                                      )
+                                    );
+                                  }}
+                                  aria-label={`Quantité de ${selectedStock?.nom || 'stock'} destinée à ce plat`}
+                                  className={`w-24 rounded-lg border bg-white px-2 py-1.5 text-right font-mono text-xs min-h-[38px] ${
+                                    exceedsFree ? 'border-red-500 text-red-700 font-bold' : 'border-emerald-300'
+                                  }`}
+                                />
+                                <span className="text-[11px] font-semibold text-stone-600 min-w-[42px] truncate">
+                                  {unitLabel}
+                                </span>
+                              </div>
+                            </div>
+
+                            {exceedsFree && (
+                              <p className="text-[11px] font-semibold text-red-700">
+                                Impossible : il ne reste que {formatQty(allocSummary.freeAvailable)} {unitLabel} non destinés sur {formatQty(allocSummary.total)} {unitLabel}. Réduisez à {formatQty(allocSummary.freeAvailable)} {unitLabel} maximum ou ajoutez du stock.
+                              </p>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -1808,17 +2240,15 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => {
-                  setShowNewMenu(false);
-                  setEditingMenu(null);
-                }}
+                onClick={closeMenuModal}
                 className="rounded-xl border border-stone-300 px-4 py-2.5 text-xs font-semibold text-stone-700 min-h-[46px]"
               >
                 Annuler
               </button>
               <button
                 type="submit"
-                className="flex-1 rounded-xl bg-[#0E8A55] py-2.5 px-4 text-sm font-bold text-white hover:bg-[#0B7145] min-h-[46px]"
+                disabled={mPhotoBusy}
+                className="flex-1 rounded-xl bg-[#0E8A55] py-2.5 px-4 text-sm font-bold text-white hover:bg-[#0B7145] disabled:opacity-50 min-h-[46px]"
               >
                 {editingMenu ? 'Enregistrer les modifications' : 'Enregistrer dans le Menu'}
               </button>
@@ -1840,14 +2270,17 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
               </h3>
               <button
                 type="button"
-                onClick={() => {
-                  setShowNewStock(false);
-                  setEditingStock(null);
-                }}
+                onClick={closeStockModal}
               >
                 <X className="w-5 h-5 text-stone-400" />
               </button>
             </div>
+            {stockModalError && (
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-xs font-semibold text-red-800 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{stockModalError}</span>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <div className="col-span-2">
                 <label className="block text-xs font-semibold text-stone-700 mb-1">Nom *</label>
@@ -2000,7 +2433,10 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                   <button
                     type="button"
                     disabled={sPhotoBusy}
-                    onClick={() => stockCameraInputRef.current?.click()}
+                    onClick={() => {
+                      persistStockDraftNow();
+                      stockCameraInputRef.current?.click();
+                    }}
                     className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-700 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50 min-h-[42px]"
                   >
                     <Camera className="w-4 h-4 shrink-0" />
@@ -2009,7 +2445,10 @@ export const MenuStockView: React.FC<MenuStockViewProps> = ({
                   <button
                     type="button"
                     disabled={sPhotoBusy}
-                    onClick={() => stockGalleryInputRef.current?.click()}
+                    onClick={() => {
+                      persistStockDraftNow();
+                      stockGalleryInputRef.current?.click();
+                    }}
                     className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3 py-2 text-xs font-bold text-stone-700 hover:bg-stone-50 disabled:opacity-50 min-h-[42px]"
                   >
                     <ImagePlus className="w-4 h-4 shrink-0" />
